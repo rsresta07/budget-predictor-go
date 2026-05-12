@@ -1,0 +1,30 @@
+-- Create UUID extension if not exists
+CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
+
+-- USERS TABLE
+CREATE TABLE users (
+id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+email TEXT UNIQUE NOT NULL,
+password_hash TEXT NOT NULL,
+created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
+
+-- CATEGORIES TABLE
+CREATE TABLE categories (
+id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+name TEXT NOT NULL,
+user_id UUID REFERENCES users(id) ON DELETE CASCADE,
+is_default BOOLEAN DEFAULT false, -- For system-standard categories
+created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
+
+-- TRANSACTIONS TABLE
+CREATE TABLE transactions (
+id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+user_id UUID REFERENCES users(id) ON DELETE CASCADE,
+category_id UUID REFERENCES categories(id) ON DELETE SET NULL,
+amount NUMERIC(12, 2) NOT NULL,
+description TEXT NOT NULL, -- This is what we will tokenize for NLP
+transaction_date DATE NOT NULL,
+created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
