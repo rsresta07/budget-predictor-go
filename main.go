@@ -30,10 +30,17 @@ func main() {
 	e.GET("/health", func(c echo.Context) error {
 		return c.JSON(http.StatusOK, map[string]string{"status": "healthy"})
 	})
-	e.GET("/transactions", cmd.GetTransactionsHandler)
 
-	e.POST("/transactions", cmd.CreateTransactionHandler)
-	e.POST("/transactions/bulk", cmd.BulkUploadHandler)
+	e.POST("/login", cmd.LoginHandler)
+
+	// Protected Routes Group
+	api := e.Group("/transactions")
+	api.Use(cmd.JWTMiddleware)
+
+	api.GET("", cmd.GetTransactionsHandler)
+	api.POST("", cmd.CreateTransactionHandler)
+	api.POST("/bulk", cmd.BulkUploadHandler)
+	api.DELETE("/:id", cmd.DeleteTransactionHandler)
 
 	// Start Server (This must be the LAST line)
 	e.Logger.Fatal(e.Start(":8080"))

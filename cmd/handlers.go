@@ -21,15 +21,24 @@ func CreateTransactionHandler(c echo.Context) error {
 		return err
 	}
 
-	// 1. Run the NLP Engine to guess the category
-	categoryID, score := nlp.FindBestCategory(req.Description, req.UserID)
+	// Grab the secure User ID from the JWT token
+	userID := c.Get("user_id").(string)
+
+	// 1. Run the NLP Engine
+	categoryID, score := nlp.FindBestCategory(req.Description, userID)
+
+	var dbCatID *string
+	if categoryID != "" {
+		dbCatID = &categoryID
+	}
 
 	// 2. Insert into DB
 	var id string
 	query := `INSERT INTO transactions (user_id, category_id, amount, description, transaction_date) 
               VALUES ($1, $2, $3, $4, $5) RETURNING id`
 
-	err := db.DB.QueryRow(query, req.UserID, categoryID, req.Amount, req.Description, req.TransactionDate).Scan(&id)
+	// Notice we pass dbCatID here instead of categoryID
+	err := db.DB.QueryRow(query, userID, dbCatID, req.Amount, req.Description, req.TransactionDate).Scan(&id)
 	if err != nil {
 		return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
 	}
@@ -44,7 +53,7 @@ func CreateTransactionHandler(c echo.Context) error {
 
 // BulkUploadHandler accepts a CSV file, processes it concurrently, and saves to DB
 func BulkUploadHandler(c echo.Context) error {
-	userID := c.FormValue("user_id")
+	userID := c.Get("user_id").(string)
 	if userID == "" {
 		return c.JSON(http.StatusBadRequest, map[string]string{"error": "user_id is required"})
 	}
@@ -112,16 +121,13 @@ type TransactionResponse struct {
 
 // GetTransactionsHandler fetches all transactions for a user
 func GetTransactionsHandler(c echo.Context) error {
-	// For a GET request, we read the user_id from the URL query parameters
-	userID := c.QueryParam("user_id")
+	userID := c.Get("user_id").(string)
 	if userID == "" {
 		return c.JSON(http.StatusBadRequest, map[string]string{"error": "user_id is required"})
 	}
 
 	var transactions []TransactionResponse
 
-	// The SQL query: Left Join ensures we still get the transaction even if the category was deleted
-	// We use TO_CHAR to format the date nicely for the frontend
 	query := `
 		SELECT 
 			t.id, 
@@ -131,7 +137,7 @@ func GetTransactionsHandler(c echo.Context) error {
 			COALESCE(c.name, 'Uncategorized') as category_name
 		FROM transactions t
 		LEFT JOIN categories c ON t.category_id = c.id
-		WHERE t.user_id = $1
+		WHERE t.user_id = $1 AND t.is_deleted = false
 		ORDER BY t.transaction_date DESC
 	`
 
@@ -147,4 +153,26 @@ func GetTransactionsHandler(c echo.Context) error {
 	}
 
 	return c.JSON(http.StatusOK, transactions)
+}
+
+// DeleteTransactionHandler softly deletes a transaction
+func DeleteTransactionHandler(c echo.Context) error {
+	// The transaction ID comes from the URL (e.g., /transactions/123)
+	transactionID := c.Param("id")
+	// The user ID comes securely from the JWT
+	userID := c.Get("user_id").(string)
+
+	query := `UPDATE transactions SET is_deleted = true WHERE id = $1 AND user_id = $2`
+	result, err := db.DB.Exec(query, transactionID, userID)
+	if err != nil {
+		return c.JSON(http.StatusInternalServerError, map[string]string{"error": "Failed to delete transaction"})
+	}
+
+	// Check if the transaction actually existed
+	rowsAffected, _ := result.RowsAffected()
+	if rowsAffected == 0 {
+		return c.JSON(http.StatusNotFound, map[string]string{"error": "Transaction not found"})
+	}
+
+	return c.JSON(http.StatusOK, map[string]string{"message": "Transaction deleted successfully"})
 }
