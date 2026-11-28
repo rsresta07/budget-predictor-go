@@ -1,0 +1,119 @@
+{
+  "info": {
+    "_postman_id": "f2ab9af8-5aa0-4e3b-b966-8682514bd333",
+    "name": "budget-tracker",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json",
+    "_exporter_id": "32932690"
+  },
+  "item": [
+    {
+      "name": "Health",
+      "request": {
+        "method": "GET",
+        "header": [],
+        "url": {
+          "raw": "http://localhost:8080/health",
+          "protocol": "http",
+          "host": [
+            "localhost"
+          ],
+          "port": "8080",
+          "path": [
+            "health"
+          ]
+        }
+      },
+      "response": []
+    },
+    {
+      "name": "Transaction",
+      "request": {
+        "method": "POST",
+        "header": [],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"description\": \"weekend netflix subscription pos debit\",\n  \"amount\": 1500.00,\n  \"date\": \"2026-05-15\",\n  \"user_id\": \"86cea1fd-203a-4b01-8263-1eaea8266fd6\"\n}",
+          "options": {
+            "raw": {
+              "language": "json"
+            }
+          }
+        },
+        "url": {
+          "raw": "http://localhost:8080/transactions",
+          "protocol": "http",
+          "host": [
+            "localhost"
+          ],
+          "port": "8080",
+          "path": [
+            "transactions"
+          ]
+        }
+      },
+      "response": []
+    },
+    {
+      "name": "Transaction Bulk",
+      "request": {
+        "method": "POST",
+        "header": [],
+        "body": {
+          "mode": "formdata",
+          "formdata": [
+            {
+              "key": "user_id",
+              "value": "86cea1fd-203a-4b01-8263-1eaea8266fd6",
+              "type": "text",
+              "uuid": "ddf1b2b6-e9a1-49f9-84a9-21784e830215"
+            },
+            {
+              "key": "file",
+              "type": "file",
+              "uuid": "e65d7c2b-1f38-46fc-a716-7b5cf2b4a377",
+              "src": "/home/chaaku/projects/budget-predictor/test.csv"
+            }
+          ]
+        },
+        "url": {
+          "raw": "http://localhost:8080/transactions/bulk",
+          "protocol": "http",
+          "host": [
+            "localhost"
+          ],
+          "port": "8080",
+          "path": [
+            "transactions",
+            "bulk"
+          ]
+        }
+      },
+      "response": []
+    },
+    {
+      "name": "Get Transaction",
+      "request": {
+        "method": "GET",
+        "header": [],
+        "url": {
+          "raw": "http://localhost:8080/transactions?user_id=86cea1fd-203a-4b01-8263-1eaea8266fd6",
+          "protocol": "http",
+          "host": [
+            "localhost"
+          ],
+          "port": "8080",
+          "path": [
+            "transactions"
+          ],
+          "query": [
+            {
+              "key": "user_id",
+              "value": "86cea1fd-203a-4b01-8263-1eaea8266fd6"
+            }
+          ]
+        }
+      },
+      "response": []
+    }
+  ]
+}
