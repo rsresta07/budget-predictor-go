@@ -4,6 +4,7 @@ import (
 	"budget-predictor/cmd"
 	"budget-predictor/db"
 	"budget-predictor/nlp"
+	"log"
 	"net/http"
 	"os"
 
@@ -12,9 +13,14 @@ import (
 )
 
 func main() {
+	loadEnvFile(".env")
+
 	connStr := os.Getenv("DATABASE_URL")
 	if connStr == "" {
-		connStr = "user=postgres password=password dbname=budget_db sslmode=disable"
+		log.Fatal("DATABASE_URL is required (set it in .env or environment)")
+	}
+	if os.Getenv("JWT_SECRET") == "" {
+		log.Fatal("JWT_SECRET is required (set it in .env or environment)")
 	}
 	db.InitDB(connStr)
 	db.Seed()
@@ -25,13 +31,37 @@ func main() {
 
 	e.Use(middleware.Logger())
 	e.Use(middleware.Recover())
-	e.Use(middleware.CORS())
+	e.Pre(middleware.CORSWithConfig(middleware.CORSConfig{
+		AllowOrigins: []string{"http://localhost:3000", "http://127.0.0.1:3000"},
+		AllowMethods: []string{
+			http.MethodGet,
+			http.MethodHead,
+			http.MethodPut,
+			http.MethodPatch,
+			http.MethodPost,
+			http.MethodDelete,
+			http.MethodOptions,
+		},
+		AllowHeaders: []string{
+			echo.HeaderOrigin,
+			echo.HeaderContentType,
+			echo.HeaderAccept,
+			echo.HeaderAuthorization,
+		},
+		AllowCredentials: true,
+	}))
 
 	e.GET("/health", func(c echo.Context) error {
 		return c.JSON(http.StatusOK, map[string]string{"status": "healthy"})
 	})
 
 	e.POST("/login", cmd.LoginHandler)
+	e.POST("/register", cmd.RegisterHandler)
+	e.POST("/logout", cmd.LogoutHandler)
+
+	meGroup := e.Group("/me")
+	meGroup.Use(cmd.JWTMiddleware)
+	meGroup.GET("", cmd.MeHandler)
 
 	// Protected Routes Group
 	api := e.Group("/transactions")
@@ -41,6 +71,26 @@ func main() {
 	api.POST("", cmd.CreateTransactionHandler)
 	api.POST("/bulk", cmd.BulkUploadHandler)
 	api.DELETE("/:id", cmd.DeleteTransactionHandler)
+
+	catGroup := e.Group("/categories")
+	catGroup.Use(cmd.JWTMiddleware)
+	catGroup.GET("", cmd.GetCategoriesHandler)
+	catGroup.POST("", cmd.CreateCategoryHandler)
+	catGroup.DELETE("/:id", cmd.DeleteCategoryHandler)
+
+	xlsxGroup := e.Group("/xlsx")
+	xlsxGroup.Use(cmd.JWTMiddleware)
+	xlsxGroup.GET("/predict", cmd.GetXlsxPredictionHandler)
+	xlsxGroup.POST("/import", cmd.ImportXlsxHandler)
+
+	budgetGroup := e.Group("/budget")
+	budgetGroup.Use(cmd.JWTMiddleware)
+	budgetGroup.GET("/months", cmd.GetBudgetWorkspaceHandler)
+	budgetGroup.POST("/months", cmd.CreateBudgetMonthHandler)
+	budgetGroup.PUT("/months/:id", cmd.UpdateBudgetMonthHandler)
+	budgetGroup.POST("/import-xlsx", cmd.ImportWorkbookToDBHandler)
+	budgetGroup.POST("/savings", cmd.UpsertSavingsPlanHandler)
+	budgetGroup.DELETE("/savings", cmd.DeleteSavingsPlanHandler)
 
 	// Start Server (This must be the LAST line)
 	e.Logger.Fatal(e.Start(":8080"))

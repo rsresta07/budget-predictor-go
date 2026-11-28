@@ -4,6 +4,7 @@ import (
 	"budget-predictor/db"
 	"budget-predictor/nlp"
 	"net/http"
+	"strings"
 
 	"github.com/labstack/echo/v4"
 )
@@ -175,4 +176,93 @@ func DeleteTransactionHandler(c echo.Context) error {
 	}
 
 	return c.JSON(http.StatusOK, map[string]string{"message": "Transaction deleted successfully"})
+}
+
+type CategoryDTO struct {
+	ID               string  `json:"id" db:"id"`
+	Name             string  `json:"name" db:"name"`
+	IsDefault        bool    `json:"is_default" db:"is_default"`
+	TransactionCount int     `json:"transaction_count" db:"transaction_count"`
+	TotalAmount      float64 `json:"total_amount" db:"total_amount"`
+}
+
+// GetCategoriesHandler lists all categories for the authenticated user with usage totals.
+func GetCategoriesHandler(c echo.Context) error {
+	userID, _ := c.Get("user_id").(string)
+	if userID == "" {
+		return c.JSON(http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+	}
+
+	var categories []CategoryDTO
+	err := db.DB.Select(&categories, `
+		SELECT c.id, c.name, COALESCE(c.is_default, false) AS is_default,
+		       COUNT(t.id) AS transaction_count,
+		       COALESCE(SUM(t.amount), 0) AS total_amount
+		FROM categories c
+		LEFT JOIN transactions t
+		  ON t.category_id = c.id
+		 AND t.user_id = $1
+		 AND COALESCE(t.is_deleted, false) = false
+		WHERE c.user_id = $1
+		GROUP BY c.id, c.name, c.is_default
+		ORDER BY c.is_default DESC, c.name ASC`, userID)
+	if err != nil {
+		return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
+	}
+	if categories == nil {
+		categories = []CategoryDTO{}
+	}
+	return c.JSON(http.StatusOK, categories)
+}
+
+// CreateCategoryHandler adds a custom category for the authenticated user.
+func CreateCategoryHandler(c echo.Context) error {
+	userID, _ := c.Get("user_id").(string)
+	if userID == "" {
+		return c.JSON(http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+	}
+
+	var req struct {
+		Name string `json:"name"`
+	}
+	if err := c.Bind(&req); err != nil {
+		return c.JSON(http.StatusBadRequest, map[string]string{"error": "invalid request"})
+	}
+	name := strings.TrimSpace(req.Name)
+	if name == "" {
+		return c.JSON(http.StatusBadRequest, map[string]string{"error": "category name is required"})
+	}
+
+	var exists bool
+	if err := db.DB.Get(&exists, `SELECT EXISTS(SELECT 1 FROM categories WHERE user_id = $1 AND LOWER(name) = LOWER($2))`, userID, name); err == nil && exists {
+		return c.JSON(http.StatusConflict, map[string]string{"error": "category already exists"})
+	}
+
+	var cat CategoryDTO
+	err := db.DB.QueryRow(`
+		INSERT INTO categories (name, user_id, is_default)
+		VALUES ($1, $2, false)
+		RETURNING id, name, is_default`, name, userID).Scan(&cat.ID, &cat.Name, &cat.IsDefault)
+	if err != nil {
+		return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
+	}
+	return c.JSON(http.StatusCreated, cat)
+}
+
+// DeleteCategoryHandler removes a user-created category.
+func DeleteCategoryHandler(c echo.Context) error {
+	userID, _ := c.Get("user_id").(string)
+	if userID == "" {
+		return c.JSON(http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+	}
+
+	catID := c.Param("id")
+	res, err := db.DB.Exec(`DELETE FROM categories WHERE id = $1 AND user_id = $2`, catID, userID)
+	if err != nil {
+		return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return c.JSON(http.StatusNotFound, map[string]string{"error": "category not found"})
+	}
+	return c.JSON(http.StatusOK, map[string]string{"status": "deleted"})
 }

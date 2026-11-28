@@ -10,15 +10,23 @@ import (
 
 func JWTMiddleware(next echo.HandlerFunc) echo.HandlerFunc {
 	return func(c echo.Context) error {
-		authHeader := c.Request().Header.Get("Authorization")
-		if authHeader == "" || !strings.HasPrefix(authHeader, "Bearer ") {
+		var tokenString string
+
+		if cookie, err := c.Cookie("token"); err == nil && cookie.Value != "" {
+			tokenString = cookie.Value
+		} else {
+			authHeader := c.Request().Header.Get("Authorization")
+			if strings.HasPrefix(authHeader, "Bearer ") {
+				tokenString = strings.TrimPrefix(authHeader, "Bearer ")
+			}
+		}
+
+		if tokenString == "" {
 			return c.JSON(http.StatusUnauthorized, map[string]string{"error": "Missing or invalid token"})
 		}
 
-		tokenString := strings.TrimPrefix(authHeader, "Bearer ")
-
 		token, err := jwt.Parse(tokenString, func(token *jwt.Token) (interface{}, error) {
-			return jwtSecret, nil
+			return getJWTSecret(), nil
 		})
 
 		if err != nil || !token.Valid {
