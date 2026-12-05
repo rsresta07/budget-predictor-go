@@ -1,12 +1,14 @@
 package cmd
 
 import (
+	"budget-predictor/bs"
 	"budget-predictor/db"
 	"budget-predictor/xlsx"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/labstack/echo/v4"
 )
@@ -30,18 +32,19 @@ type BudgetMonthDTO struct {
 	Incomes             []IncomeItem           `json:"incomes"`
 	Expenses            []xlsx.CategoryExpense `json:"expenses"`
 	Accounts            []xlsx.AccountBalance  `json:"accounts"`
+	Days                int                    `json:"days"`            // length of this Nepali month (29-32)
+	DaysLeft            int                    `json:"days_left"`       // days remaining incl. today; 0 once the month is over
+	IsCurrent           bool                   `json:"is_current"`      // today falls inside this month
+	ClosingBalance      float64                `json:"closing_balance"` // starting balance + income - expenses
 }
 
+// CreateMonthRequest adds a specific Nepali month. Both fields are optional:
+// with neither, the month after the latest existing one is created.
 type CreateMonthRequest struct {
-	Name                string  `json:"name"`
-	StartYear           int     `json:"start_year"`
-	StartMonth          int     `json:"start_month"` // 1-12; start_date becomes 15th, end_date becomes 14th of next month
-	StartingBalance     float64 `json:"starting_balance"`
-	TotalNetIncome      float64 `json:"total_net_income"`
-	Budget              float64 `json:"budget"`
-	GoalFundamentalsPct float64 `json:"goal_fundamentals_pct"`
-	GoalFunPct          float64 `json:"goal_fun_pct"`
-	GoalFuturePct       float64 `json:"goal_future_pct"`
+	BSYear          int      `json:"bs_year"`
+	BSMonth         int      `json:"bs_month"` // 1 = Baisakh ... 12 = Chaitra
+	StartingBalance *float64 `json:"starting_balance"`
+	Budget          *float64 `json:"budget"`
 }
 
 type UpdateMonthRequest struct {
@@ -56,30 +59,6 @@ type UpdateMonthRequest struct {
 	Accounts            []xlsx.AccountBalance  `json:"accounts"`
 }
 
-var nepaliMonthNames = [12]string{
-	"Magh", "Falgun", "Chaitra",
-	"Baisakh", "Jestha", "Ashadh",
-	"Shrawan", "Bhadra", "Ashwin",
-	"Kartik", "Mangsir", "Poush",
-}
-
-func currentNepaliPeriod(now time.Time) (string, time.Time, time.Time) {
-	y, m, d := now.Date()
-	if d < 15 {
-		prev := time.Date(y, m, 1, 0, 0, 0, 0, time.UTC).AddDate(0, -1, 0)
-		y, m = prev.Year(), prev.Month()
-	}
-	startDate := time.Date(y, m, 15, 0, 0, 0, 0, time.UTC)
-	endDate := startDate.AddDate(0, 1, -1)
-
-	bsYear := y + 57
-	if m <= time.March {
-		bsYear = y + 56
-	}
-	name := nepaliMonthNames[int(m)-1] + " " + strconv.Itoa(bsYear)
-	return name, startDate, endDate
-}
-
 // GetBudgetWorkspaceHandler returns all Nepali budget months, expenses, accounts, savings plans, and next-month prediction.
 func GetBudgetWorkspaceHandler(c echo.Context) error {
 	userID, _ := c.Get("user_id").(string)
@@ -87,13 +66,10 @@ func GetBudgetWorkspaceHandler(c echo.Context) error {
 		return c.JSON(http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
 	}
 
-	curName, curStart, curEnd := currentNepaliPeriod(time.Now())
-	_, _ = db.DB.Exec(`
-		INSERT INTO budget_months (user_id, name, start_date, end_date, starting_balance, total_net_income, budget, goal_fundamentals_pct, goal_fun_pct, goal_future_pct)
-		VALUES ($1, $2, $3, $4, 0, 0, 0, 40, 40, 20)
-		ON CONFLICT (user_id, name) DO NOTHING`,
-		userID, curName, curStart.Format("2006-01-02"), curEnd.Format("2006-01-02"),
-	)
+	now := time.Now()
+	if err := EnsureCurrentMonths(userID, now); err != nil {
+		return c.JSON(http.StatusInternalServerError, map[string]string{"error": "could not prepare current month: " + err.Error()})
+	}
 
 	var months []BudgetMonthDTO
 	err := db.DB.Select(&months, `
@@ -108,23 +84,9 @@ func GetBudgetWorkspaceHandler(c echo.Context) error {
 
 	var wbMonths []xlsx.MonthlySheet
 	for i := range months {
-		var incs []IncomeItem
-		_ = db.DB.Select(&incs, `SELECT source, amount FROM month_incomes WHERE month_id = $1 ORDER BY source`, months[i].ID)
-		if incs == nil {
-			incs = []IncomeItem{}
-		}
-		months[i].Incomes = incs
-
-		var exps []xlsx.CategoryExpense
-		_ = db.DB.Select(&exps, `SELECT category, bucket, amount FROM month_expenses WHERE month_id = $1 ORDER BY bucket, category`, months[i].ID)
-		months[i].Expenses = exps
-
-		var accs []xlsx.AccountBalance
-		_ = db.DB.Select(&accs, `SELECT account, amount FROM month_accounts WHERE month_id = $1 ORDER BY account`, months[i].ID)
-		months[i].Accounts = accs
-
+		populateMonthDetails(&months[i], now)
 		var totalExp float64
-		for _, e := range exps {
+		for _, e := range months[i].Expenses {
 			totalExp += e.Amount
 		}
 		wbMonths = append(wbMonths, xlsx.MonthlySheet{
@@ -134,13 +96,16 @@ func GetBudgetWorkspaceHandler(c echo.Context) error {
 			Budget:          months[i].Budget,
 			TotalExpense:    totalExp,
 			Remaining:       months[i].TotalNetIncome - totalExp,
-			Expenses:        exps,
-			Accounts:        accs,
+			Expenses:        months[i].Expenses,
+			Accounts:        months[i].Accounts,
 		})
 	}
 
 	var plans []xlsx.SavingsPlanItem
 	_ = db.DB.Select(&plans, `SELECT name, target_amount, collected_total, type, remarks FROM savings_plans WHERE user_id = $1 ORDER BY name`, userID)
+	if plans == nil {
+		plans = []xlsx.SavingsPlanItem{}
+	}
 
 	fundPct, funPct, futurePct := 40.0, 40.0, 20.0
 	if len(months) > 0 {
@@ -161,7 +126,287 @@ func GetBudgetWorkspaceHandler(c echo.Context) error {
 	})
 }
 
-// CreateBudgetMonthHandler creates a new Nepali month (15th of start_month to 14th of next month).
+func parsePageLimit(c echo.Context, defaultLimit int) (int, int, int) {
+	page := 1
+	if p, err := strconv.Atoi(c.QueryParam("page")); err == nil && p > 0 {
+		page = p
+	}
+	limit := defaultLimit
+	if l, err := strconv.Atoi(c.QueryParam("limit")); err == nil && l > 0 {
+		if l > 100 {
+			l = 100
+		}
+		limit = l
+	}
+	return page, limit, (page - 1) * limit
+}
+
+func populateMonthDetails(m *BudgetMonthDTO, now time.Time) {
+	var incs []IncomeItem
+	_ = db.DB.Select(&incs, `SELECT source, amount FROM month_incomes WHERE month_id = $1 ORDER BY source`, m.ID)
+	if incs == nil {
+		incs = []IncomeItem{}
+	}
+	m.Incomes = incs
+
+	var exps []xlsx.CategoryExpense
+	_ = db.DB.Select(&exps, `SELECT category, bucket, amount FROM month_expenses WHERE month_id = $1 ORDER BY bucket, category`, m.ID)
+	if exps == nil {
+		exps = []xlsx.CategoryExpense{}
+	}
+	m.Expenses = exps
+
+	var accs []xlsx.AccountBalance
+	_ = db.DB.Select(&accs, `SELECT account, amount FROM month_accounts WHERE month_id = $1 ORDER BY account`, m.ID)
+	if accs == nil {
+		accs = []xlsx.AccountBalance{}
+	}
+	m.Accounts = accs
+
+	var spent float64
+	for _, e := range exps {
+		spent += e.Amount
+	}
+	m.ClosingBalance = m.StartingBalance + m.TotalNetIncome - spent
+
+	start, errS := time.Parse(dateLayout, m.StartDate)
+	end, errE := time.Parse(dateLayout, m.EndDate)
+	if errS == nil && errE == nil {
+		m.Days, m.DaysLeft = periodInfo(start, end, now)
+		today := dateOnly(now)
+		m.IsCurrent = !today.Before(start) && !today.After(end)
+	}
+}
+
+// GetBudgetHistoryHandler returns paginated budget months for /history (default limit 10).
+func GetBudgetHistoryHandler(c echo.Context) error {
+	userID, _ := c.Get("user_id").(string)
+	if userID == "" {
+		return c.JSON(http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+	}
+
+	page, limit, offset := parsePageLimit(c, 10)
+	search := strings.TrimSpace(c.QueryParam("search"))
+	bucket := strings.TrimSpace(c.QueryParam("bucket"))
+	if bucket == "ALL" {
+		bucket = ""
+	}
+	like := "%" + search + "%"
+
+	where := `WHERE bm.user_id = $1`
+	args := []interface{}{userID}
+	argIdx := 2
+
+	if search != "" && bucket != "" {
+		where += ` AND (bm.name ILIKE $` + strconv.Itoa(argIdx) + ` OR EXISTS (SELECT 1 FROM month_expenses me WHERE me.month_id = bm.id AND me.bucket = $` + strconv.Itoa(argIdx+1) + ` AND (me.category ILIKE $` + strconv.Itoa(argIdx) + ` OR me.bucket ILIKE $` + strconv.Itoa(argIdx) + `)))`
+		args = append(args, like, bucket)
+		argIdx += 2
+	} else if search != "" {
+		where += ` AND (bm.name ILIKE $` + strconv.Itoa(argIdx) + ` OR EXISTS (SELECT 1 FROM month_expenses me WHERE me.month_id = bm.id AND (me.category ILIKE $` + strconv.Itoa(argIdx) + ` OR me.bucket ILIKE $` + strconv.Itoa(argIdx) + `)))`
+		args = append(args, like)
+		argIdx++
+	} else if bucket != "" {
+		where += ` AND EXISTS (SELECT 1 FROM month_expenses me WHERE me.month_id = bm.id AND me.bucket = $` + strconv.Itoa(argIdx) + `)`
+		args = append(args, bucket)
+		argIdx++
+	}
+
+	var total int
+	if err := db.DB.Get(&total, `SELECT COUNT(*) FROM budget_months bm `+where, args...); err != nil {
+		return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
+	}
+
+	query := `
+		SELECT bm.id, bm.name, to_char(bm.start_date, 'YYYY-MM-DD') as start_date, to_char(bm.end_date, 'YYYY-MM-DD') as end_date,
+		       bm.starting_balance, bm.total_net_income, bm.budget, bm.goal_fundamentals_pct, bm.goal_fun_pct, bm.goal_future_pct
+		FROM budget_months bm
+		` + where + `
+		ORDER BY bm.start_date DESC, bm.created_at DESC
+		LIMIT $` + strconv.Itoa(argIdx) + ` OFFSET $` + strconv.Itoa(argIdx+1)
+	queryArgs := append(args, limit, offset)
+
+	var months []BudgetMonthDTO
+	if err := db.DB.Select(&months, query, queryArgs...); err != nil {
+		return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
+	}
+	if months == nil {
+		months = []BudgetMonthDTO{}
+	}
+	for i := range months {
+		populateMonthDetails(&months[i], time.Now())
+	}
+
+	return c.JSON(http.StatusOK, map[string]interface{}{
+		"items":    months,
+		"total":    total,
+		"page":     page,
+		"limit":    limit,
+		"has_more": offset+len(months) < total,
+	})
+}
+
+type WorkbookBucketCategory struct {
+	Category string  `json:"category" db:"category"`
+	Bucket   string  `json:"bucket" db:"bucket"`
+	Total    float64 `json:"total" db:"total"`
+}
+
+// GetWorkbookBucketCategoriesHandler returns paginated, searchable aggregated workbook bucket categories.
+func GetWorkbookBucketCategoriesHandler(c echo.Context) error {
+	userID, _ := c.Get("user_id").(string)
+	if userID == "" {
+		return c.JSON(http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+	}
+
+	page, limit, offset := parsePageLimit(c, 10)
+	search := strings.TrimSpace(c.QueryParam("search"))
+
+	where := `WHERE bm.user_id = $1`
+	args := []interface{}{userID}
+	argIdx := 2
+	if search != "" {
+		where += ` AND (me.category ILIKE $2 OR me.bucket ILIKE $2)`
+		args = append(args, "%"+search+"%")
+		argIdx++
+	}
+
+	var total int
+	countQuery := `
+		SELECT COUNT(*) FROM (
+			SELECT 1
+			FROM month_expenses me
+			JOIN budget_months bm ON bm.id = me.month_id
+			` + where + `
+			GROUP BY me.category, me.bucket
+		) sub`
+	if err := db.DB.Get(&total, countQuery, args...); err != nil {
+		return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
+	}
+
+	query := `
+		SELECT me.category, me.bucket, COALESCE(SUM(me.amount), 0) AS total
+		FROM month_expenses me
+		JOIN budget_months bm ON bm.id = me.month_id
+		` + where + `
+		GROUP BY me.category, me.bucket
+		ORDER BY me.bucket, me.category
+		LIMIT $` + strconv.Itoa(argIdx) + ` OFFSET $` + strconv.Itoa(argIdx+1)
+	queryArgs := append(args, limit, offset)
+
+	var items []WorkbookBucketCategory
+	if err := db.DB.Select(&items, query, queryArgs...); err != nil {
+		return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
+	}
+	if items == nil {
+		items = []WorkbookBucketCategory{}
+	}
+
+	return c.JSON(http.StatusOK, map[string]interface{}{
+		"items":    items,
+		"total":    total,
+		"page":     page,
+		"limit":    limit,
+		"has_more": offset+len(items) < total,
+	})
+}
+
+// GetMonthExpensesHandler returns paginated and searchable expenses for a single budget month.
+func GetMonthExpensesHandler(c echo.Context) error {
+	userID, _ := c.Get("user_id").(string)
+	monthID := c.Param("id")
+	if userID == "" || monthID == "" {
+		return c.JSON(http.StatusBadRequest, map[string]string{"error": "invalid request"})
+	}
+
+	var owns bool
+	if err := db.DB.Get(&owns, `SELECT EXISTS(SELECT 1 FROM budget_months WHERE id = $1 AND user_id = $2)`, monthID, userID); err != nil || !owns {
+		return c.JSON(http.StatusNotFound, map[string]string{"error": "budget month not found"})
+	}
+
+	page, limit, offset := parsePageLimit(c, 10)
+	search := strings.TrimSpace(c.QueryParam("search"))
+
+	where := `WHERE month_id = $1`
+	args := []interface{}{monthID}
+	argIdx := 2
+	if search != "" {
+		where += ` AND (category ILIKE $2 OR bucket ILIKE $2)`
+		args = append(args, "%"+search+"%")
+		argIdx++
+	}
+
+	var total int
+	if err := db.DB.Get(&total, `SELECT COUNT(*) FROM month_expenses `+where, args...); err != nil {
+		return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
+	}
+
+	query := `SELECT category, bucket, amount FROM month_expenses ` + where + ` ORDER BY bucket, category LIMIT $` + strconv.Itoa(argIdx) + ` OFFSET $` + strconv.Itoa(argIdx+1)
+	queryArgs := append(args, limit, offset)
+
+	var items []xlsx.CategoryExpense
+	if err := db.DB.Select(&items, query, queryArgs...); err != nil {
+		return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
+	}
+	if items == nil {
+		items = []xlsx.CategoryExpense{}
+	}
+
+	return c.JSON(http.StatusOK, map[string]interface{}{
+		"items":    items,
+		"total":    total,
+		"page":     page,
+		"limit":    limit,
+		"has_more": offset+len(items) < total,
+	})
+}
+
+// CalendarMonth is one selectable Nepali month in the calendar listing.
+type CalendarMonth struct {
+	BSYear    int    `json:"bs_year"`
+	BSMonth   int    `json:"bs_month"` // 1 = Baisakh ... 12 = Chaitra
+	Name      string `json:"name"`
+	StartDate string `json:"start_date"`
+	EndDate   string `json:"end_date"`
+	Days      int    `json:"days"`
+	Exists    bool   `json:"exists"`
+	IsCurrent bool   `json:"is_current"`
+}
+
+// GetBudgetCalendarHandler lists Nepali months from 18 months back through next month,
+// flagging which ones the user already has, so the UI can offer a pick-list instead of free text.
+func GetBudgetCalendarHandler(c echo.Context) error {
+	userID, _ := c.Get("user_id").(string)
+	if userID == "" {
+		return c.JSON(http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+	}
+	var names []string
+	if err := db.DB.Select(&names, `SELECT name FROM budget_months WHERE user_id = $1`, userID); err != nil {
+		return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
+	}
+	have := make(map[string]bool, len(names))
+	for _, n := range names {
+		have[n] = true
+	}
+
+	current := bs.Containing(time.Now())
+	first := current
+	for i := 0; i < 18; i++ {
+		first = first.Prev()
+	}
+	out := []CalendarMonth{}
+	for m := current.Next(); !m.Before(first); m = m.Prev() {
+		s, e := m.Range()
+		out = append(out, CalendarMonth{
+			BSYear: m.Year, BSMonth: m.Index + 1, Name: m.Label(),
+			StartDate: s.Format(dateLayout), EndDate: e.Format(dateLayout),
+			Days: m.Days(), Exists: have[m.Label()], IsCurrent: m == current,
+		})
+	}
+	return c.JSON(http.StatusOK, map[string]interface{}{"months": out})
+}
+
+// CreateBudgetMonthHandler adds a Nepali month. The name and dates come from the
+// Nepali calendar; balances carry over from the closest earlier month.
 func CreateBudgetMonthHandler(c echo.Context) error {
 	userID, _ := c.Get("user_id").(string)
 	if userID == "" {
@@ -172,40 +417,101 @@ func CreateBudgetMonthHandler(c echo.Context) error {
 	if err := c.Bind(&req); err != nil {
 		return c.JSON(http.StatusBadRequest, map[string]string{"error": "invalid request"})
 	}
-	if req.Name == "" || req.StartYear == 0 || req.StartMonth < 1 || req.StartMonth > 12 {
-		return c.JSON(http.StatusBadRequest, map[string]string{"error": "name, start_year, and start_month (1-12) are required"})
-	}
-	if req.GoalFundamentalsPct == 0 && req.GoalFunPct == 0 && req.GoalFuturePct == 0 {
-		req.GoalFundamentalsPct, req.GoalFunPct, req.GoalFuturePct = 40, 40, 20
+
+	var target bs.Month
+	switch {
+	case req.BSYear != 0 || req.BSMonth != 0:
+		if req.BSYear < 2000 || req.BSYear > 2200 || req.BSMonth < 1 || req.BSMonth > 12 {
+			return c.JSON(http.StatusBadRequest, map[string]string{"error": "bs_year (e.g. 2083) and bs_month (1-12) are required together"})
+		}
+		target = bs.Month{Year: req.BSYear, Index: req.BSMonth - 1}
+	default:
+		if err := EnsureCurrentMonths(userID, time.Now()); err != nil {
+			return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		}
+		var latest monthRow
+		if err := db.DB.Get(&latest, `SELECT id, name, start_date, end_date FROM budget_months WHERE user_id = $1 ORDER BY start_date DESC LIMIT 1`, userID); err != nil {
+			return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		}
+		target = monthForRow(latest).Next()
 	}
 
-	startDate := time.Date(req.StartYear, time.Month(req.StartMonth), 15, 0, 0, 0, 0, time.UTC)
-	endDate := startDate.AddDate(0, 1, -1) // 14th of next month
+	if bs.Containing(time.Now()).Next().Before(target) {
+		return c.JSON(http.StatusBadRequest, map[string]string{"error": "months more than one month ahead cannot be created yet"})
+	}
 
-	var id string
-	err := db.DB.QueryRow(`
-		INSERT INTO budget_months (user_id, name, start_date, end_date, starting_balance, total_net_income, budget, goal_fundamentals_pct, goal_fun_pct, goal_future_pct)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-		RETURNING id`,
-		userID, req.Name, startDate.Format("2006-01-02"), endDate.Format("2006-01-02"),
-		req.StartingBalance, req.TotalNetIncome, req.Budget,
-		req.GoalFundamentalsPct, req.GoalFunPct, req.GoalFuturePct,
-	).Scan(&id)
+	seed, err := seedFromPrevious(userID, target)
 	if err != nil {
 		return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
 	}
-
-	// Seed default accounts
-	for _, acc := range []string{"Cash", "eSewa", "LSL", "PCBL", "Khalti", "GFIL"} {
-		_, _ = db.DB.Exec(`INSERT INTO month_accounts (month_id, account, amount) VALUES ($1, $2, 0) ON CONFLICT DO NOTHING`, id, acc)
+	if req.StartingBalance != nil {
+		seed.StartingBalance = *req.StartingBalance
+	}
+	if req.Budget != nil {
+		if *req.Budget < 0 {
+			return c.JSON(http.StatusBadRequest, map[string]string{"error": "budget must be non-negative"})
+		}
+		seed.Budget = *req.Budget
 	}
 
+	id, err := insertMonth(userID, seed)
+	if err != nil {
+		return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
+	}
+	if id == "" {
+		return c.JSON(http.StatusConflict, map[string]string{"error": target.Label() + " already exists"})
+	}
+	s, e := target.Range()
 	return c.JSON(http.StatusCreated, map[string]interface{}{
-		"id":         id,
-		"name":       req.Name,
-		"start_date": startDate.Format("2006-01-02"),
-		"end_date":   endDate.Format("2006-01-02"),
+		"id": id, "name": target.Label(),
+		"start_date": s.Format(dateLayout), "end_date": e.Format(dateLayout),
 	})
+}
+
+// SyncCarryOverHandler resets a month's starting balance to the previous month's closing balance.
+// Use it after correcting an earlier month; manual edits of the starting balance are never overwritten automatically.
+func SyncCarryOverHandler(c echo.Context) error {
+	userID, _ := c.Get("user_id").(string)
+	monthID := c.Param("id")
+	if userID == "" || monthID == "" {
+		return c.JSON(http.StatusBadRequest, map[string]string{"error": "invalid request"})
+	}
+
+	var cur struct {
+		StartDate time.Time `db:"start_date"`
+	}
+	if err := db.DB.Get(&cur, `SELECT start_date FROM budget_months WHERE id = $1 AND user_id = $2`, monthID, userID); err != nil {
+		return c.JSON(http.StatusNotFound, map[string]string{"error": "budget month not found"})
+	}
+	var prevID string
+	err := db.DB.Get(&prevID, `SELECT id FROM budget_months WHERE user_id = $1 AND start_date < $2 ORDER BY start_date DESC LIMIT 1`,
+		userID, cur.StartDate.Format(dateLayout))
+	if err != nil {
+		return c.JSON(http.StatusNotFound, map[string]string{"error": "there is no earlier month to carry over from"})
+	}
+	closing, err := closingBalance(db.DB, prevID)
+	if err != nil {
+		return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
+	}
+	if _, err := db.DB.Exec(`UPDATE budget_months SET starting_balance = $1 WHERE id = $2 AND user_id = $3`, closing, monthID, userID); err != nil {
+		return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
+	}
+	return c.JSON(http.StatusOK, map[string]interface{}{"starting_balance": closing})
+}
+
+func validateMonthUpdate(req *UpdateMonthRequest) string {
+	if req.Budget < 0 {
+		return "budget must be non-negative"
+	}
+	for _, p := range []float64{req.GoalFundamentalsPct, req.GoalFunPct, req.GoalFuturePct} {
+		if p < 0 || p > 100 {
+			return "bucket percentages must be between 0 and 100"
+		}
+	}
+	if sum := req.GoalFundamentalsPct + req.GoalFunPct + req.GoalFuturePct; sum < 99.99 || sum > 100.01 {
+		return "bucket percentages must add up to 100"
+	}
+	return ""
 }
 
 // UpdateBudgetMonthHandler updates income, budget, target %, expenses, and bank balances for a month.
@@ -220,21 +526,75 @@ func UpdateBudgetMonthHandler(c echo.Context) error {
 	if err := c.Bind(&req); err != nil {
 		return c.JSON(http.StatusBadRequest, map[string]string{"error": "invalid body"})
 	}
+	if msg := validateMonthUpdate(&req); msg != "" {
+		return c.JSON(http.StatusBadRequest, map[string]string{"error": msg})
+	}
+
+	// Merge duplicate rows and drop blanks so the unique constraints can never silently drop money.
+	incomes := map[string]*IncomeItem{}
+	var incomeOrder []string
+	for _, inc := range req.Incomes {
+		src := trimLabel(inc.Source)
+		if src == "" || inc.Amount < 0 {
+			continue
+		}
+		key := strings.ToLower(src)
+		if cur, ok := incomes[key]; ok {
+			cur.Amount += inc.Amount
+			continue
+		}
+		incomes[key] = &IncomeItem{Source: src, Amount: inc.Amount}
+		incomeOrder = append(incomeOrder, key)
+	}
+	type expKey struct{ cat, bucket string }
+	expenses := map[expKey]*xlsx.CategoryExpense{}
+	var expenseOrder []expKey
+	for _, exp := range req.Expenses {
+		cat := trimLabel(exp.Category)
+		if cat == "" || exp.Amount < 0 || !validBucket(exp.Bucket) {
+			continue
+		}
+		key := expKey{strings.ToLower(cat), exp.Bucket}
+		if cur, ok := expenses[key]; ok {
+			cur.Amount += exp.Amount
+			continue
+		}
+		expenses[key] = &xlsx.CategoryExpense{Category: cat, Bucket: exp.Bucket, Amount: exp.Amount}
+		expenseOrder = append(expenseOrder, key)
+	}
+	accounts := map[string]*xlsx.AccountBalance{}
+	var accountOrder []string
+	for _, acc := range req.Accounts {
+		name := trimLabel(acc.Account)
+		if !hasAlphanumeric(name) {
+			continue
+		}
+		key := strings.ToLower(name)
+		if _, ok := accounts[key]; ok {
+			continue
+		}
+		accounts[key] = &xlsx.AccountBalance{Account: name, Amount: acc.Amount}
+		accountOrder = append(accountOrder, key)
+	}
+
+	totalIncome := req.TotalNetIncome
+	if len(incomeOrder) > 0 {
+		totalIncome = 0
+		for _, k := range incomeOrder {
+			totalIncome += incomes[k].Amount
+		}
+	}
+	if totalIncome < 0 {
+		return c.JSON(http.StatusBadRequest, map[string]string{"error": "income must be non-negative"})
+	}
 
 	tx, err := db.DB.Beginx()
 	if err != nil {
 		return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
 	}
+	defer func() { _ = tx.Rollback() }()
 
-	totalIncome := req.TotalNetIncome
-	if len(req.Incomes) > 0 {
-		totalIncome = 0
-		for _, inc := range req.Incomes {
-			totalIncome += inc.Amount
-		}
-	}
-
-	_, err = tx.Exec(`
+	res, err := tx.Exec(`
 		UPDATE budget_months
 		SET starting_balance = $1, total_net_income = $2, budget = $3,
 		    goal_fundamentals_pct = $4, goal_fun_pct = $5, goal_future_pct = $6
@@ -244,113 +604,79 @@ func UpdateBudgetMonthHandler(c echo.Context) error {
 		monthID, userID,
 	)
 	if err != nil {
-		_ = tx.Rollback()
 		return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
 	}
-
-	_, _ = tx.Exec(`DELETE FROM month_incomes WHERE month_id = $1`, monthID)
-	for _, inc := range req.Incomes {
-		_, _ = tx.Exec(`
-			INSERT INTO month_incomes (month_id, source, amount)
-			VALUES ($1, $2, $3)
-			ON CONFLICT (month_id, source) DO UPDATE SET amount = EXCLUDED.amount`,
-			monthID, inc.Source, inc.Amount,
-		)
+	// Child rows are only touched after the month is proven to belong to this user.
+	if n, _ := res.RowsAffected(); n == 0 {
+		return c.JSON(http.StatusNotFound, map[string]string{"error": "budget month not found"})
 	}
 
-	_, _ = tx.Exec(`DELETE FROM month_expenses WHERE month_id = $1`, monthID)
-	for _, exp := range req.Expenses {
-		_, _ = tx.Exec(`
-			INSERT INTO month_expenses (month_id, category, bucket, amount)
-			VALUES ($1, $2, $3, $4)
-			ON CONFLICT (month_id, category, bucket) DO UPDATE SET amount = EXCLUDED.amount`,
-			monthID, exp.Category, exp.Bucket, exp.Amount,
-		)
+	fail := func(err error) error {
+		return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
 	}
-
-	_, _ = tx.Exec(`DELETE FROM month_accounts WHERE month_id = $1`, monthID)
-	for _, acc := range req.Accounts {
-		_, _ = tx.Exec(`
-			INSERT INTO month_accounts (month_id, account, amount)
-			VALUES ($1, $2, $3)
-			ON CONFLICT (month_id, account) DO UPDATE SET amount = EXCLUDED.amount`,
-			monthID, acc.Account, acc.Amount,
-		)
+	if _, err := tx.Exec(`DELETE FROM month_incomes WHERE month_id = $1`, monthID); err != nil {
+		return fail(err)
+	}
+	for _, k := range incomeOrder {
+		if _, err := tx.Exec(`INSERT INTO month_incomes (month_id, source, amount) VALUES ($1, $2, $3)`, monthID, incomes[k].Source, incomes[k].Amount); err != nil {
+			return fail(err)
+		}
+	}
+	if _, err := tx.Exec(`DELETE FROM month_expenses WHERE month_id = $1`, monthID); err != nil {
+		return fail(err)
+	}
+	for _, k := range expenseOrder {
+		e := expenses[k]
+		if _, err := tx.Exec(`INSERT INTO month_expenses (month_id, category, bucket, amount) VALUES ($1, $2, $3, $4)`, monthID, e.Category, e.Bucket, e.Amount); err != nil {
+			return fail(err)
+		}
+	}
+	if _, err := tx.Exec(`DELETE FROM month_accounts WHERE month_id = $1`, monthID); err != nil {
+		return fail(err)
+	}
+	for _, k := range accountOrder {
+		if _, err := tx.Exec(`INSERT INTO month_accounts (month_id, account, amount) VALUES ($1, $2, $3)`, monthID, accounts[k].Account, accounts[k].Amount); err != nil {
+			return fail(err)
+		}
 	}
 
 	if err := tx.Commit(); err != nil {
-		return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return fail(err)
 	}
-
 	return c.JSON(http.StatusOK, map[string]string{"status": "updated"})
 }
 
-var nepaliMonthAliasToADMonth = map[string]time.Month{
-	"magh":        time.January,
-	"falgun":      time.February,
-	"phalgun":     time.February,
-	"chaitra":     time.March,
-	"chait":       time.March,
-	"baisakh":     time.April,
-	"baishakh":    time.April,
-	"vaisakh":     time.April,
-	"jestha":      time.May,
-	"jetha":       time.May,
-	"ashadh":      time.June,
-	"assar":       time.June,
-	"asar":        time.June,
-	"ashad":       time.June,
-	"shrawan":     time.July,
-	"shawan":      time.July,
-	"sawan":       time.July,
-	"shravan":     time.July,
-	"bhadra":      time.August,
-	"bhadau":      time.August,
-	"ashwin":      time.September,
-	"asoj":        time.September,
-	"ashoj":       time.September,
-	"kartik":      time.October,
-	"mangsir":     time.November,
-	"marga":       time.November,
-	"margasirsha": time.November,
-	"poush":       time.December,
-	"pus":         time.December,
-	"paush":       time.December,
+func hasAlphanumeric(s string) bool {
+	for _, r := range s {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			return true
+		}
+	}
+	return false
 }
 
-func nepaliMonthToDates(name string, fallbackStart time.Time) (time.Time, time.Time) {
-	fields := strings.Fields(strings.ToLower(strings.TrimSpace(name)))
-	var adMonth time.Month
-	var bsYear int
+func validBucket(b string) bool {
+	return b == "Fundamentals" || b == "Fun Bucket" || b == "Future You"
+}
 
-	for _, f := range fields {
-		if m, ok := nepaliMonthAliasToADMonth[f]; ok && adMonth == 0 {
-			adMonth = m
-			continue
+// nepaliMonthToDates maps a workbook sheet name such as "Asaar 2083" or "Poush" onto the real
+// Nepali calendar. A missing year resolves to the latest such month that is not in the future.
+// The returned label is canonical ("Ashadh 2083") so imports never duplicate auto-created months.
+func nepaliMonthToDates(name string, now time.Time, fallback bs.Month) (label string, start, end time.Time) {
+	idx, year, ok := bs.Parse(name)
+	m := fallback
+	if ok {
+		current := bs.Containing(now)
+		if year == 0 {
+			year = current.Year
+			if current.Before(bs.Month{Year: year, Index: idx}) {
+				year--
+			}
 		}
-		if y, err := strconv.Atoi(f); err == nil && y >= 2000 && y <= 2200 {
-			bsYear = y
-		}
+		m = bs.Month{Year: year, Index: idx}
 	}
-
-	if adMonth == 0 {
-		return fallbackStart, fallbackStart.AddDate(0, 1, -1)
-	}
-	if bsYear == 0 {
-		bsYear = fallbackStart.Year() + 57
-		if adMonth <= time.March {
-			bsYear = fallbackStart.Year() + 56
-		}
-	}
-
-	adYear := bsYear - 57
-	if adMonth <= time.March {
-		adYear = bsYear - 56
-	}
-
-	startDate := time.Date(adYear, adMonth, 15, 0, 0, 0, 0, time.UTC)
-	endDate := startDate.AddDate(0, 1, -1)
-	return startDate, endDate
+	start, end = m.Range()
+	return m.Label(), start, end
 }
 
 // ImportWorkbookToDBHandler imports an uploaded .xlsx workbook into budget_months, month_expenses, month_accounts, and savings_plans.
@@ -375,15 +701,29 @@ func ImportWorkbookToDBHandler(c echo.Context) error {
 		return c.JSON(http.StatusBadRequest, map[string]string{"error": "invalid xlsx: " + err.Error()})
 	}
 
+	// Bring any legacy-named months onto the Nepali calendar first so the import updates them in place.
+	if err := normalizeLegacyMonths(userID); err != nil {
+		return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
+	}
+
 	tx, err := db.DB.Beginx()
 	if err != nil {
 		return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
 	}
+	defer func() { _ = tx.Rollback() }()
+	fail := func(err error) error {
+		return c.JSON(http.StatusInternalServerError, map[string]string{"error": "import failed: " + err.Error()})
+	}
 
 	now := time.Now().UTC()
+	current := bs.Containing(now)
 	for idx, m := range wb.Months {
-		fallbackStart := time.Date(now.Year(), now.Month(), 15, 0, 0, 0, 0, time.UTC).AddDate(0, -idx, 0)
-		startDate, endDate := nepaliMonthToDates(m.Month, fallbackStart)
+		// A sheet whose name is not a Nepali month is placed relative to today (newest first).
+		fallback := current
+		for i := 0; i < idx; i++ {
+			fallback = fallback.Prev()
+		}
+		label, startDate, endDate := nepaliMonthToDates(m.Month, now, fallback)
 
 		var monthID string
 		err := tx.QueryRow(`
@@ -396,33 +736,40 @@ func ImportWorkbookToDBHandler(c echo.Context) error {
 			    total_net_income = EXCLUDED.total_net_income,
 			    budget = EXCLUDED.budget
 			RETURNING id`,
-			userID, m.Month, startDate.Format("2006-01-02"), endDate.Format("2006-01-02"),
+			userID, label, startDate.Format(dateLayout), endDate.Format(dateLayout),
 			m.StartingBalance, m.TotalNetIncome, m.Budget,
 		).Scan(&monthID)
 		if err != nil {
-			continue
+			return fail(err)
 		}
 
 		for _, exp := range m.Expenses {
-			_, _ = tx.Exec(`
+			if _, err := tx.Exec(`
 				INSERT INTO month_expenses (month_id, category, bucket, amount)
 				VALUES ($1, $2, $3, $4)
 				ON CONFLICT (month_id, category, bucket) DO UPDATE SET amount = EXCLUDED.amount`,
 				monthID, exp.Category, exp.Bucket, exp.Amount,
-			)
+			); err != nil {
+				return fail(err)
+			}
 		}
 		for _, acc := range m.Accounts {
-			_, _ = tx.Exec(`
+			if !hasAlphanumeric(acc.Account) {
+				continue
+			}
+			if _, err := tx.Exec(`
 				INSERT INTO month_accounts (month_id, account, amount)
 				VALUES ($1, $2, $3)
 				ON CONFLICT (month_id, account) DO UPDATE SET amount = EXCLUDED.amount`,
 				monthID, acc.Account, acc.Amount,
-			)
+			); err != nil {
+				return fail(err)
+			}
 		}
 	}
 
 	for _, p := range wb.Plan {
-		_, _ = tx.Exec(`
+		if _, err := tx.Exec(`
 			INSERT INTO savings_plans (user_id, name, target_amount, collected_total, type, remarks)
 			VALUES ($1, $2, $3, $4, $5, $6)
 			ON CONFLICT (user_id, name) DO UPDATE
@@ -431,7 +778,9 @@ func ImportWorkbookToDBHandler(c echo.Context) error {
 			    type = EXCLUDED.type,
 			    remarks = EXCLUDED.remarks`,
 			userID, p.Name, p.TargetAmount, p.CollectedTotal, p.Type, p.Remarks,
-		)
+		); err != nil {
+			return fail(err)
+		}
 	}
 
 	if err := tx.Commit(); err != nil {
