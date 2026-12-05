@@ -17,7 +17,6 @@ func getJWTSecret() []byte {
 	return []byte(os.Getenv("JWT_SECRET"))
 }
 
-
 func init() {
 }
 
@@ -75,7 +74,8 @@ func LoginHandler(c echo.Context) error {
 		ID           string `db:"id"`
 		PasswordHash string `db:"password_hash"`
 	}
-	err := db.DB.Get(&user, "SELECT id, password_hash FROM users WHERE email = $1", req.Email)
+	email := strings.TrimSpace(strings.ToLower(req.Email))
+	err := db.DB.Get(&user, "SELECT id, password_hash FROM users WHERE LOWER(email) = $1", email)
 	if err != nil {
 		return c.JSON(http.StatusUnauthorized, map[string]string{"error": "Invalid email or password"})
 	}

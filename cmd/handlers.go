@@ -5,6 +5,7 @@ import (
 	"budget-predictor/nlp"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/labstack/echo/v4"
 )
@@ -19,11 +20,25 @@ type TransactionRequest struct {
 func CreateTransactionHandler(c echo.Context) error {
 	req := new(TransactionRequest)
 	if err := c.Bind(req); err != nil {
-		return err
+		return c.JSON(http.StatusBadRequest, map[string]string{"error": "invalid request"})
 	}
 
 	// Grab the secure User ID from the JWT token
-	userID := c.Get("user_id").(string)
+	userID, _ := c.Get("user_id").(string)
+	if userID == "" {
+		return c.JSON(http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+	}
+
+	req.Description = strings.TrimSpace(req.Description)
+	if req.Description == "" {
+		return c.JSON(http.StatusBadRequest, map[string]string{"error": "description is required"})
+	}
+	if req.Amount <= 0 {
+		return c.JSON(http.StatusBadRequest, map[string]string{"error": "amount must be greater than zero"})
+	}
+	if _, err := time.Parse("2006-01-02", req.TransactionDate); err != nil {
+		return c.JSON(http.StatusBadRequest, map[string]string{"error": "date must be YYYY-MM-DD"})
+	}
 
 	// 1. Run the NLP Engine
 	categoryID, score := nlp.FindBestCategory(req.Description, userID)
@@ -54,9 +69,9 @@ func CreateTransactionHandler(c echo.Context) error {
 
 // BulkUploadHandler accepts a CSV file, processes it concurrently, and saves to DB
 func BulkUploadHandler(c echo.Context) error {
-	userID := c.Get("user_id").(string)
+	userID, _ := c.Get("user_id").(string)
 	if userID == "" {
-		return c.JSON(http.StatusBadRequest, map[string]string{"error": "user_id is required"})
+		return c.JSON(http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
 	}
 
 	// Read the file
@@ -122,9 +137,9 @@ type TransactionResponse struct {
 
 // GetTransactionsHandler fetches all transactions for a user
 func GetTransactionsHandler(c echo.Context) error {
-	userID := c.Get("user_id").(string)
+	userID, _ := c.Get("user_id").(string)
 	if userID == "" {
-		return c.JSON(http.StatusBadRequest, map[string]string{"error": "user_id is required"})
+		return c.JSON(http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
 	}
 
 	var transactions []TransactionResponse
@@ -161,7 +176,7 @@ func DeleteTransactionHandler(c echo.Context) error {
 	// The transaction ID comes from the URL (e.g., /transactions/123)
 	transactionID := c.Param("id")
 	// The user ID comes securely from the JWT
-	userID := c.Get("user_id").(string)
+	userID, _ := c.Get("user_id").(string)
 
 	query := `UPDATE transactions SET is_deleted = true WHERE id = $1 AND user_id = $2`
 	result, err := db.DB.Exec(query, transactionID, userID)
