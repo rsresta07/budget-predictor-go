@@ -12,7 +12,7 @@ Authoritative rules for the Go REST API.
 | HTTP Framework | Echo v4 (`github.com/labstack/echo/v4`) |
 | Database | PostgreSQL via `sqlx` (`github.com/jmoiron/sqlx`) + `lib/pq` |
 | Auth | JWT (`github.com/golang-jwt/jwt/v5`) + bcrypt |
-| Packages | `cmd/` handlers, `db/` connection & seeding, `nlp/` categorization, `xlsx/` parser & predictor |
+| Packages | `cmd/` handlers, `bs/` Nepali (Bikram Sambat) calendar, `db/` connection & seeding, `nlp/` categorization, `xlsx/` parser & predictor |
 | Config | `.env` loaded by `loadEnvFile()` in `env.go`; template at `.env.example` |
 
 ---
@@ -24,8 +24,10 @@ Authoritative rules for the Go REST API.
 - **B-3** Test `xlsx/` changes against `../Budget Tracking.xlsx`: `go test -v ./xlsx/...`.
 - **B-4** Never hardcode secrets. All sensitive config (`DATABASE_URL`, `JWT_SECRET`, `SEED_USER_EMAIL`, `SEED_USER_PASSWORD`, `BUDGET_XLSX_PATH`) comes from environment variables loaded via `.env`.
 - **B-5** Fatal startup if `DATABASE_URL` or `JWT_SECRET` is missing. No silent fallback to hardcoded values.
-- **B-6** Nepali months always span **15th of the start English month → 14th of the next month**. This logic lives in `CreateBudgetMonthHandler` and must not drift.
+- **B-6** Budget months are real Nepali (BS) calendar months (29–32 days), derived only from the `bs` package. A month's `name` is always the canonical label `<Month> <BS year>` (e.g. `Mangsir 2083`) and its dates are `bs.Month.Range()`. `EnsureCurrentMonths` (`cmd/month_sync.go`) auto-creates every month up to the current one and carries over the previous month's closing balance, budget, bucket split and account balances. Never reintroduce an English start-day setting, and never accept a free-text month name or dates from the client. `users.budget_start_day` is legacy and unused.
 - **B-7** Verify every change with `go vet ./... && go test ./... && go build ./...` from `budget-predictor-api/`.
+- **B-8** Any handler that rewrites child rows (`month_incomes`, `month_expenses`, `month_accounts`) must first prove the parent month belongs to the JWT user (e.g. check `RowsAffected` of the scoped `UPDATE`) and propagate every SQL error; never discard `tx.Exec` errors.
+- **B-9** Changes to `bs/` month-length data must be cross-checked against an independent BS converter for every month start; `go test ./bs/...` must pass.
 
 ---
 
@@ -36,7 +38,7 @@ Authoritative rules for the Go REST API.
 | `users` | Auth — `email`, `password_hash` |
 | `categories` | NLP categories — per user or default |
 | `transactions` | Legacy per-transaction log |
-| `budget_months` | Nepali monthly sheet — income, budget, goal bucket %, dates |
+| `budget_months` | Nepali monthly sheet — canonical BS name, calendar dates, starting (carried-over) balance, income, budget, goal bucket % |
 | `month_expenses` | Category expense rows per month per bucket |
 | `month_accounts` | Per-account wallet/bank balance per month |
 | `savings_plans` | Goal items — target, collected, type, remarks |
