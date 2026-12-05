@@ -26,5 +26,72 @@ func InitDB(dataSourceName string) {
 		log.Printf("Warning: could not ensure transactions.is_deleted column: %v", err)
 	}
 
+	if _, err = DB.Exec(`CREATE TABLE IF NOT EXISTS recurring_items (
+		id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+		user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+		kind TEXT NOT NULL CHECK (kind IN ('expense', 'income')),
+		name TEXT NOT NULL,
+		bucket TEXT NOT NULL DEFAULT '',
+		amount NUMERIC(12, 2) NOT NULL CHECK (amount > 0),
+		created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+		UNIQUE(user_id, kind, name, bucket)
+	)`); err != nil {
+		log.Printf("Warning: could not ensure recurring_items table: %v", err)
+	}
+
+	for _, stmt := range []string{
+		`ALTER TABLE recurring_items ADD COLUMN IF NOT EXISTS frequency TEXT NOT NULL DEFAULT 'monthly'`,
+		`ALTER TABLE recurring_items ADD COLUMN IF NOT EXISTS due_day INT NOT NULL DEFAULT 1`,
+		`ALTER TABLE recurring_items ADD COLUMN IF NOT EXISTS due_month INT NOT NULL DEFAULT 0`,
+		`CREATE TABLE IF NOT EXISTS category_allowances (
+			id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+			user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+			category TEXT NOT NULL,
+			amount NUMERIC(12, 2) NOT NULL CHECK (amount >= 0),
+			rollover BOOLEAN NOT NULL DEFAULT false,
+			created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+			UNIQUE(user_id, category)
+		)`,
+		`CREATE TABLE IF NOT EXISTS debts (
+			id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+			user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+			name TEXT NOT NULL,
+			balance NUMERIC(14, 2) NOT NULL CHECK (balance >= 0),
+			apr NUMERIC(6, 2) NOT NULL DEFAULT 0 CHECK (apr >= 0),
+			min_payment NUMERIC(12, 2) NOT NULL DEFAULT 0 CHECK (min_payment >= 0),
+			created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+			UNIQUE(user_id, name)
+		)`,
+		`CREATE TABLE IF NOT EXISTS debt_balances (
+			debt_id UUID NOT NULL REFERENCES debts(id) ON DELETE CASCADE,
+			month_start DATE NOT NULL,
+			balance NUMERIC(14, 2) NOT NULL,
+			PRIMARY KEY (debt_id, month_start)
+		)`,
+		`CREATE TABLE IF NOT EXISTS spend_tags (
+			id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+			user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+			tag TEXT NOT NULL,
+			amount NUMERIC(12, 2) NOT NULL CHECK (amount > 0),
+			category TEXT NOT NULL DEFAULT '',
+			note TEXT NOT NULL DEFAULT '',
+			spent_on DATE NOT NULL,
+			created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+		)`,
+		`ALTER TABLE month_accounts ADD COLUMN IF NOT EXISTS currency TEXT NOT NULL DEFAULT 'NPR'`,
+		`CREATE TABLE IF NOT EXISTS exchange_rates (
+			currency TEXT PRIMARY KEY,
+			npr_per_unit NUMERIC(18, 6) NOT NULL CHECK (npr_per_unit > 0),
+			source TEXT NOT NULL,
+			rate_date DATE,
+			fetched_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP
+		)`,
+		`CREATE INDEX IF NOT EXISTS spend_tags_user_tag_idx ON spend_tags (user_id, tag)`,
+	} {
+		if _, err = DB.Exec(stmt); err != nil {
+			log.Printf("Warning: schema ensure failed: %v", err)
+		}
+	}
+
 	log.Println("Database connection established")
 }
