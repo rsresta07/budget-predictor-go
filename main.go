@@ -70,6 +70,8 @@ func main() {
 	api.GET("", cmd.GetTransactionsHandler)
 	api.POST("", cmd.CreateTransactionHandler)
 	api.POST("/bulk", cmd.BulkUploadHandler)
+	api.POST("/preview", cmd.PreviewImportHandler)
+	api.GET("/totals", cmd.GetTransactionTotalsHandler)
 	api.DELETE("/:id", cmd.DeleteTransactionHandler)
 
 	catGroup := e.Group("/categories")
@@ -83,6 +85,14 @@ func main() {
 	xlsxGroup.GET("/predict", cmd.GetXlsxPredictionHandler)
 	xlsxGroup.POST("/import", cmd.ImportXlsxHandler)
 
+	exportGroup := e.Group("/export")
+	exportGroup.Use(cmd.JWTMiddleware)
+	exportGroup.GET("", cmd.ExportHandler)
+
+	importGroup := e.Group("/import")
+	importGroup.Use(cmd.JWTMiddleware)
+	importGroup.POST("/backup", cmd.RestoreBackupHandler)
+
 	budgetGroup := e.Group("/budget")
 	budgetGroup.Use(cmd.JWTMiddleware)
 	budgetGroup.GET("/months", cmd.GetBudgetWorkspaceHandler)
@@ -93,10 +103,32 @@ func main() {
 	budgetGroup.PUT("/months/:id", cmd.UpdateBudgetMonthHandler)
 	budgetGroup.POST("/months/:id/carry-over", cmd.SyncCarryOverHandler)
 	budgetGroup.GET("/calendar", cmd.GetBudgetCalendarHandler)
+	budgetGroup.GET("/recurring", cmd.GetRecurringHandler)
+	budgetGroup.POST("/recurring", cmd.CreateRecurringHandler)
+	budgetGroup.DELETE("/recurring/:id", cmd.DeleteRecurringHandler)
+	budgetGroup.GET("/allowances", cmd.GetAllowancesHandler)
+	budgetGroup.PUT("/allowances", cmd.SetAllowanceHandler)
+	budgetGroup.DELETE("/allowances", cmd.DeleteAllowanceHandler)
+	budgetGroup.GET("/insights", cmd.GetInsightsHandler)
+	budgetGroup.GET("/rates", cmd.GetRatesHandler)
+	budgetGroup.GET("/debts", cmd.GetDebtsHandler)
+	budgetGroup.POST("/debts", cmd.SaveDebtHandler)
+	budgetGroup.DELETE("/debts/:id", cmd.DeleteDebtHandler)
+	budgetGroup.GET("/networth", cmd.GetNetWorthHandler)
+	budgetGroup.GET("/cashflow", cmd.GetCashFlowHandler)
+	budgetGroup.POST("/tags", cmd.AddTagEntryHandler)
+	budgetGroup.GET("/tags", cmd.GetTagsHandler)
+	budgetGroup.GET("/tags/:tag", cmd.GetTagEntriesHandler)
+	budgetGroup.DELETE("/tags/entries/:id", cmd.DeleteTagEntryHandler)
 	budgetGroup.POST("/import-xlsx", cmd.ImportWorkbookToDBHandler)
+	budgetGroup.GET("/savings", cmd.GetSavingsPlansHandler)
 	budgetGroup.POST("/savings", cmd.UpsertSavingsPlanHandler)
 	budgetGroup.DELETE("/savings", cmd.DeleteSavingsPlanHandler)
 
 	// Start Server (This must be the LAST line)
-	e.Logger.Fatal(e.Start(":8080"))
+	port := os.Getenv("PORT")
+	if port == "" {
+		port = "8080"
+	}
+	e.Logger.Fatal(e.Start(":" + port))
 }
