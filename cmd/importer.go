@@ -238,8 +238,10 @@ func BulkUploadHandler(c echo.Context) error {
 	defer func() { _ = tx.Rollback() }()
 
 	// Re-importing overlapping statements must not double-count: skip an identical live transaction on the same day.
-	const query = `INSERT INTO transactions (user_id, category_id, amount, description, transaction_date)
-		SELECT $1::uuid, $2::uuid, $3::numeric, $4::text, $5::date
+	// clock_timestamp() (not the transaction's start time) keeps the file order for rows that share a date,
+	// so "newest first" is stable.
+	const query = `INSERT INTO transactions (user_id, category_id, amount, description, transaction_date, created_at)
+		SELECT $1::uuid, $2::uuid, $3::numeric, $4::text, $5::date, clock_timestamp()
 		WHERE NOT EXISTS (
 			SELECT 1 FROM transactions
 			WHERE user_id = $1::uuid AND description = $4::text AND amount = $3::numeric
