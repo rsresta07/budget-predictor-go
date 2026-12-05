@@ -78,9 +78,14 @@ func ImportXlsxHandler(c echo.Context) error {
 						catPtr = &catID
 					}
 					desc := exp.Category + " (" + m.Month + " - " + exp.Bucket + ")"
-					_, err = tx.Exec(`INSERT INTO transactions (user_id, category_id, amount, description, transaction_date) VALUES ($1, $2, $3, $4, CURRENT_DATE)`, userID, catPtr, exp.Amount, desc)
+					res, err := tx.Exec(`INSERT INTO transactions (user_id, category_id, amount, description, transaction_date)
+						SELECT $1::uuid, $2::uuid, $3::numeric, $4::text, CURRENT_DATE
+						WHERE NOT EXISTS (SELECT 1 FROM transactions WHERE user_id = $1::uuid AND description = $4::text AND amount = $3::numeric AND is_deleted = false)`,
+						userID, catPtr, exp.Amount, desc)
 					if err == nil {
-						importedCount++
+						if n, _ := res.RowsAffected(); n > 0 {
+							importedCount++
+						}
 					}
 				}
 			}

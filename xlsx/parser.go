@@ -19,6 +19,8 @@ type CategoryExpense struct {
 type AccountBalance struct {
 	Account string  `json:"account"`
 	Amount  float64 `json:"amount"`
+	// Currency is the ISO code the balance is held in; empty means NPR.
+	Currency string `json:"currency" db:"currency"`
 }
 
 type MonthlySheet struct {
@@ -34,11 +36,11 @@ type MonthlySheet struct {
 }
 
 type SavingsPlanItem struct {
-	Name           string  `json:"name"`
-	TargetAmount   float64 `json:"target_amount"`
-	CollectedTotal float64 `json:"collected_total"`
-	Type           string  `json:"type"`
-	Remarks        string  `json:"remarks"`
+	Name           string  `json:"name" db:"name"`
+	TargetAmount   float64 `json:"target_amount" db:"target_amount"`
+	CollectedTotal float64 `json:"collected_total" db:"collected_total"`
+	Type           string  `json:"type" db:"type"`
+	Remarks        string  `json:"remarks" db:"remarks"`
 }
 
 type WorkbookData struct {

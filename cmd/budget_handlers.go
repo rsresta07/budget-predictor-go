@@ -114,31 +114,46 @@ func GetBudgetWorkspaceHandler(c echo.Context) error {
 		futurePct = months[0].GoalFuturePct
 	}
 
+	// A month still in progress holds only part of its spending and would drag the forecast down,
+	// so it is left out once at least two finished months have data.
+	var started, finished []xlsx.MonthlySheet
+	for i := range months {
+		isFuture := !months[i].IsCurrent && months[i].DaysLeft > 0
+		if isFuture {
+			continue // prepared in advance (e.g. recurring items only); not real spending yet
+		}
+		w := wbMonths[i]
+		started = append(started, w)
+		if !months[i].IsCurrent && (len(w.Expenses) > 0 || w.TotalNetIncome > 0) {
+			finished = append(finished, w)
+		}
+	}
+	forecastMonths := started
+	if len(finished) >= 2 {
+		forecastMonths = finished
+	}
 	prediction := xlsx.PredictNextMonthWithGoals(&xlsx.WorkbookData{
-		Months: wbMonths,
+		Months: forecastMonths,
 		Plan:   plans,
 	}, fundPct, funPct, futurePct)
+	prediction.NextMonth = bs.Containing(now).Next().Label()
+
+	// Rates are advisory here: if they cannot be loaded the page still works in NPR.
+	rates := map[string]float64{baseCurrency: 1}
+	if t, err := ensureRates(false); err == nil {
+		rates = t.Rates
+	}
 
 	return c.JSON(http.StatusOK, map[string]interface{}{
 		"months":     months,
 		"plan":       plans,
 		"prediction": prediction,
+		"rates":      rates,
 	})
 }
 
 func parsePageLimit(c echo.Context, defaultLimit int) (int, int, int) {
-	page := 1
-	if p, err := strconv.Atoi(c.QueryParam("page")); err == nil && p > 0 {
-		page = p
-	}
-	limit := defaultLimit
-	if l, err := strconv.Atoi(c.QueryParam("limit")); err == nil && l > 0 {
-		if l > 100 {
-			l = 100
-		}
-		limit = l
-	}
-	return page, limit, (page - 1) * limit
+	return pageArgs(c, defaultLimit)
 }
 
 func populateMonthDetails(m *BudgetMonthDTO, now time.Time) {
@@ -157,7 +172,7 @@ func populateMonthDetails(m *BudgetMonthDTO, now time.Time) {
 	m.Expenses = exps
 
 	var accs []xlsx.AccountBalance
-	_ = db.DB.Select(&accs, `SELECT account, amount FROM month_accounts WHERE month_id = $1 ORDER BY account`, m.ID)
+	_ = db.DB.Select(&accs, `SELECT account, amount, currency FROM month_accounts WHERE month_id = $1 ORDER BY account`, m.ID)
 	if accs == nil {
 		accs = []xlsx.AccountBalance{}
 	}
@@ -573,8 +588,27 @@ func UpdateBudgetMonthHandler(c echo.Context) error {
 		if _, ok := accounts[key]; ok {
 			continue
 		}
-		accounts[key] = &xlsx.AccountBalance{Account: name, Amount: acc.Amount}
+		accounts[key] = &xlsx.AccountBalance{Account: name, Amount: acc.Amount, Currency: strings.ToUpper(strings.TrimSpace(acc.Currency))}
 		accountOrder = append(accountOrder, key)
+	}
+
+	// A foreign currency must be one we hold a rate for, otherwise totals could not be converted.
+	var rates map[string]float64
+	for _, k := range accountOrder {
+		cur := accounts[k].Currency
+		if cur == "" || cur == baseCurrency {
+			continue
+		}
+		if rates == nil {
+			t, err := ensureRates(false)
+			if err != nil {
+				return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			}
+			rates = t.Rates
+		}
+		if _, ok := rates[cur]; !ok {
+			return c.JSON(http.StatusBadRequest, map[string]string{"error": "unsupported or unavailable currency: " + cur})
+		}
 	}
 
 	totalIncome := req.TotalNetIncome
@@ -631,11 +665,27 @@ func UpdateBudgetMonthHandler(c echo.Context) error {
 			return fail(err)
 		}
 	}
+	// An account sent without a currency keeps the one it already had, so older clients cannot reset it to NPR.
+	var existing []struct {
+		Account  string `db:"account"`
+		Currency string `db:"currency"`
+	}
+	if err := tx.Select(&existing, `SELECT account, currency FROM month_accounts WHERE month_id = $1`, monthID); err != nil {
+		return fail(err)
+	}
+	keptCurrency := map[string]string{}
+	for _, e := range existing {
+		keptCurrency[strings.ToLower(e.Account)] = e.Currency
+	}
 	if _, err := tx.Exec(`DELETE FROM month_accounts WHERE month_id = $1`, monthID); err != nil {
 		return fail(err)
 	}
 	for _, k := range accountOrder {
-		if _, err := tx.Exec(`INSERT INTO month_accounts (month_id, account, amount) VALUES ($1, $2, $3)`, monthID, accounts[k].Account, accounts[k].Amount); err != nil {
+		cur := accounts[k].Currency
+		if cur == "" {
+			cur = normaliseCurrency(keptCurrency[k])
+		}
+		if _, err := tx.Exec(`INSERT INTO month_accounts (month_id, account, amount, currency) VALUES ($1, $2, $3, $4)`, monthID, accounts[k].Account, accounts[k].Amount, cur); err != nil {
 			return fail(err)
 		}
 	}
@@ -800,6 +850,37 @@ type UpsertSavingsPlanRequest struct {
 	TargetAmount   float64 `json:"target_amount"`
 	CollectedTotal float64 `json:"collected_total"`
 	Remarks        string  `json:"remarks"`
+}
+
+// SavingsSummary covers every goal.
+type SavingsSummary struct {
+	TotalSaved  float64 `json:"total_saved"`
+	TotalTarget float64 `json:"total_target"`
+}
+
+// GetSavingsPlansHandler lists savings goals, one page at a time. Query: page, limit (max 20), search (name).
+func GetSavingsPlansHandler(c echo.Context) error {
+	userID, _ := c.Get("user_id").(string)
+	if userID == "" {
+		return c.JSON(http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+	}
+	page, limit, offset := pageArgs(c, defaultPageSize)
+	term := searchTerm(c)
+	var sum struct {
+		Total  int     `db:"total"`
+		Saved  float64 `db:"saved"`
+		Target float64 `db:"target"`
+	}
+	if err := db.DB.Get(&sum, `SELECT COUNT(*) AS total, COALESCE(SUM(collected_total), 0) AS saved, COALESCE(SUM(target_amount), 0) AS target
+		FROM savings_plans WHERE user_id = $1 AND ($2 = '' OR name ILIKE $3)`, userID, term, likePattern(term)); err != nil {
+		return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
+	}
+	items := []xlsx.SavingsPlanItem{}
+	if err := db.DB.Select(&items, `SELECT name, target_amount, collected_total, type, remarks FROM savings_plans
+		WHERE user_id = $1 AND ($2 = '' OR name ILIKE $3) ORDER BY name LIMIT $4 OFFSET $5`, userID, term, likePattern(term), limit, offset); err != nil {
+		return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
+	}
+	return c.JSON(http.StatusOK, makePage(items, sum.Total, page, limit, SavingsSummary{TotalSaved: sum.Saved, TotalTarget: sum.Target}))
 }
 
 // UpsertSavingsPlanHandler creates or updates a savings goal for the authenticated user.

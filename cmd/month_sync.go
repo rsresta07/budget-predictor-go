@@ -126,8 +126,8 @@ func insertMonth(userID string, s monthSeed) (string, error) {
 
 	if s.CarryFromID != "" {
 		if _, err := tx.Exec(`
-			INSERT INTO month_accounts (month_id, account, amount)
-			SELECT $1, account, amount FROM month_accounts WHERE month_id = $2`, id, s.CarryFromID); err != nil {
+			INSERT INTO month_accounts (month_id, account, amount, currency)
+			SELECT $1, account, amount, currency FROM month_accounts WHERE month_id = $2`, id, s.CarryFromID); err != nil {
 			return "", err
 		}
 	}
@@ -141,6 +141,9 @@ func insertMonth(userID string, s monthSeed) (string, error) {
 				return "", err
 			}
 		}
+	}
+	if err := applyRecurring(tx, userID, id, s.Month); err != nil {
+		return "", err
 	}
 	return id, tx.Commit()
 }
