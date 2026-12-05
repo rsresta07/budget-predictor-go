@@ -159,6 +159,8 @@ func applyRecurring(tx *sqlx.Tx, userID, monthID string, m bs.Month) error {
 
 func applyItems(tx *sqlx.Tx, monthID string, m bs.Month, items []RecurringItem) error {
 	hasIncome := false
+	var userID string
+	var monthStart time.Time
 	for _, it := range items {
 		amount := it.postingAmount(m)
 		if amount <= 0 {
@@ -180,6 +182,21 @@ func applyItems(tx *sqlx.Tx, monthID string, m bs.Month, items []RecurringItem) 
 			ON CONFLICT (month_id, category, bucket) DO UPDATE SET amount = month_expenses.amount + EXCLUDED.amount`,
 			monthID, it.Name, it.Bucket, it.Amount); err != nil {
 			return err
+		}
+		// A recurring Future You deposit is a deposit into the goal of the same name.
+		if it.Bucket == futureBucketName {
+			if userID == "" {
+				if err := tx.Get(&userID, `SELECT user_id FROM budget_months WHERE id = $1`, monthID); err != nil {
+					return err
+				}
+				var err error
+				if monthStart, err = monthStartOf(tx, monthID); err != nil {
+					return err
+				}
+			}
+			if err := moveGoal(tx, userID, it.Name, monthStart, it.Amount, "recurring"); err != nil {
+				return err
+			}
 		}
 	}
 	if hasIncome {

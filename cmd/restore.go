@@ -37,6 +37,7 @@ func restoreBackup(tx *sqlx.Tx, userID string, doc backupDoc, replace bool) (res
 	if replace {
 		for _, q := range []string{
 			`DELETE FROM budget_months WHERE user_id = $1`,
+			`DELETE FROM savings_ledger WHERE user_id = $1`,
 			`DELETE FROM savings_plans WHERE user_id = $1`,
 			`DELETE FROM recurring_items WHERE user_id = $1`,
 			`DELETE FROM category_allowances WHERE user_id = $1`,

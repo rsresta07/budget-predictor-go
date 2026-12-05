@@ -3,6 +3,7 @@ package cmd
 import (
 	"budget-predictor/bs"
 	"testing"
+	"time"
 )
 
 func TestRecurringPosting(t *testing.T) {
@@ -218,5 +219,24 @@ func TestPaging(t *testing.T) {
 	}
 	if got := likePattern(`50%_off\`); got != `%50\%\_off\\%` {
 		t.Fatalf("likePattern = %q", got)
+	}
+}
+
+func TestSavingsAtRebuildsHistory(t *testing.T) {
+	d := func(day string) time.Time { v, _ := time.Parse("2006-01-02", day); return v }
+	ledger := []ledgerRow{
+		{MonthStart: d("2026-10-17"), Delta: 3000},
+		{MonthStart: d("2026-11-17"), Delta: 5000},
+	}
+	total := 10000.0 // 2000 opening + 3000 + 5000
+	cases := map[string]float64{
+		"2026-09-17": 2000,  // before any movement
+		"2026-10-17": 5000,  // opening + October
+		"2026-11-17": 10000, // everything
+	}
+	for day, want := range cases {
+		if got := savingsAt(total, ledger, d(day)); got != want {
+			t.Errorf("savingsAt(%s) = %v, want %v", day, got, want)
+		}
 	}
 }

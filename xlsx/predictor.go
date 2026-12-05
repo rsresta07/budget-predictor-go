@@ -7,6 +7,13 @@ import (
 	"strings"
 )
 
+const futureBucket = "Future You"
+
+type catKey struct {
+	category string
+	bucket   string
+}
+
 type CategoryPrediction struct {
 	Category        string  `json:"category"`
 	Bucket          string  `json:"bucket"`
@@ -14,6 +21,13 @@ type CategoryPrediction struct {
 	AverageAmount   float64 `json:"average_amount"`
 	LastMonthAmount float64 `json:"last_month_amount"`
 	Trend           string  `json:"trend"` // "up", "down", "stable"
+	// Low and High bracket the likely range (about 80%), from how far past forecasts missed.
+	Low  float64 `json:"low"`
+	High float64 `json:"high"`
+	// Confidence is "high", "medium" or "low", from how much history there is and how well it forecast itself.
+	Confidence string `json:"confidence"`
+	// Method is the forecaster that backtested best for this category.
+	Method string `json:"method"`
 }
 
 type BucketSummary struct {
@@ -32,7 +46,13 @@ type BudgetPrediction struct {
 	ProjectedSavings      float64              `json:"projected_savings"`
 	BucketBreakdown       []BucketSummary      `json:"bucket_breakdown"`
 	CategoryPredictions   []CategoryPrediction `json:"category_predictions"`
-	MonthsAnalyzed        int                  `json:"months_analyzed"`
+	// PredictedSavings is the Future You bucket (goal deposits); it is not part of PredictedTotalExpense.
+	PredictedSavings float64 `json:"predicted_savings"`
+	MonthsAnalyzed   int     `json:"months_analyzed"`
+	// Range for the total, and how close past total forecasts landed (nil until 4 months exist).
+	LowTotalExpense  float64  `json:"low_total_expense"`
+	HighTotalExpense float64  `json:"high_total_expense"`
+	AccuracyPct      *float64 `json:"accuracy_pct"`
 }
 
 var nepaliCycle = [12]string{
@@ -49,10 +69,10 @@ var nepaliCycleIndex = map[string]int{
 	"shrawan": 3, "shawan": 3, "sawan": 3, "shravan": 3,
 	"bhadra": 4, "bhadau": 4,
 	"ashwin": 5, "asoj": 5, "ashoj": 5,
-	"kartik": 6,
+	"kartik":  6,
 	"mangsir": 7, "marga": 7, "margasirsha": 7,
 	"poush": 8, "pus": 8, "paush": 8,
-	"magh": 9,
+	"magh":   9,
 	"falgun": 10, "phalgun": 10,
 	"chaitra": 11, "chait": 11,
 }
@@ -137,10 +157,6 @@ func PredictNextMonthWithGoals(wb *WorkbookData, fundPct, funPct, futurePct floa
 	}
 
 	// Collect per-category series across active months
-	type catKey struct {
-		category string
-		bucket   string
-	}
 	series := make(map[catKey][]float64)
 	for idx, m := range chrono {
 		for _, exp := range m.Expenses {
@@ -160,36 +176,17 @@ func PredictNextMonthWithGoals(wb *WorkbookData, fundPct, funPct, futurePct floa
 	}
 
 	const decay = 0.65 // weight multiplier per step back in time (~35% EWMA alpha)
+	chosen := make(map[catKey]forecaster, len(series))
+	var lowTotal, highTotal float64
 	for k, vals := range series {
-		var nonZero []float64
 		var sum float64
 		for _, v := range vals {
 			sum += v
-			if v > 0 {
-				nonZero = append(nonZero, v)
-			}
 		}
-
-		// Winsorize extreme one-off spikes when >= 3 non-zero observations exist
-		med := medianFloat64(nonZero)
-		var weightedSum, weightTotal float64
-		for i, v := range vals {
-			damped := v
-			if len(nonZero) >= 3 && med > 0 && v > med*2.5 {
-				// Pull extreme spikes halfway back toward the 2.5x median cap
-				capVal := med * 2.5
-				damped = capVal + (v-capVal)*0.35
-			}
-			w := math.Pow(decay, float64(n-1-i))
-			weightedSum += damped * w
-			weightTotal += w
-		}
-
+		f := chooseForecaster(vals)
+		chosen[k] = f
+		pred := f.run(vals)
 		avg := sum / float64(n)
-		pred := 0.0
-		if weightTotal > 0 {
-			pred = weightedSum / weightTotal
-		}
 		last := vals[n-1]
 
 		trend := "stable"
@@ -203,16 +200,24 @@ func PredictNextMonthWithGoals(wb *WorkbookData, fundPct, funPct, futurePct floa
 			trend = "up"
 		}
 
+		low, high, conf := forecastRange(vals, f, pred)
+		if k.bucket != futureBucket {
+			lowTotal += low
+			highTotal += high
+		}
 		pred = round2(pred)
-		avg = round2(avg)
 
 		catPreds = append(catPreds, CategoryPrediction{
 			Category:        k.category,
 			Bucket:          k.bucket,
 			PredictedAmount: pred,
-			AverageAmount:   avg,
+			AverageAmount:   round2(avg),
 			LastMonthAmount: round2(last),
 			Trend:           trend,
+			Low:             round2(low),
+			High:            round2(high),
+			Confidence:      conf,
+			Method:          f.name,
 		})
 		bucketTotals[k.bucket] += pred
 	}
@@ -221,17 +226,22 @@ func PredictNextMonthWithGoals(wb *WorkbookData, fundPct, funPct, futurePct floa
 		return catPreds[i].PredictedAmount > catPreds[j].PredictedAmount
 	})
 
+	// Future You is money set aside, not spending: it is reported on its own and kept out of the
+	// expense total, the budget and the range. Bucket percentages still use the whole plan.
 	var totalPred, totalExp float64
-	for _, b := range []string{"Fundamentals", "Fun Bucket", "Future You"} {
+	planTotal := bucketTotals[futureBucket]
+	for _, b := range []string{"Fundamentals", "Fun Bucket"} {
 		totalPred += bucketTotals[b]
+		planTotal += bucketTotals[b]
 	}
+	savings := bucketTotals[futureBucket]
 
 	var incSum, incWeightTotal float64
 	var incCount int
 	for i, m := range chrono {
-		monthExp := m.TotalExpense
-		if monthExp == 0 && len(m.Expenses) > 0 {
-			for _, e := range m.Expenses {
+		var monthExp float64 // spending only; Future You deposits are savings
+		for _, e := range m.Expenses {
+			if e.Bucket != futureBucket {
 				monthExp += e.Amount
 			}
 		}
@@ -248,6 +258,14 @@ func PredictNextMonthWithGoals(wb *WorkbookData, fundPct, funPct, futurePct floa
 	if incCount > 0 && incWeightTotal > 0 {
 		avgInc = round2(incSum / incWeightTotal)
 	}
+	spendSeries := make(map[catKey][]float64, len(series))
+	for k, v := range series {
+		if k.bucket != futureBucket {
+			spendSeries[k] = v
+		}
+	}
+	accuracy, spread := backtestTotal(spendSeries, chosen, n)
+	lowTotal, highTotal = totalRange(lowTotal, highTotal, totalPred, spread)
 	avgExp := round2(totalExp / float64(n))
 	totalPred = round2(totalPred)
 
@@ -260,8 +278,11 @@ func PredictNextMonthWithGoals(wb *WorkbookData, fundPct, funPct, futurePct floa
 	for _, b := range []string{"Fundamentals", "Fun Bucket", "Future You"} {
 		amt := round2(bucketTotals[b])
 		pct := 0.0
-		if totalPred > 0 {
-			pct = round2((amt / totalPred) * 100)
+		// The 40/40/20-style goals are shares of income; fall back to the plan total with no income on record.
+		if avgInc > 0 {
+			pct = round2((amt / avgInc) * 100)
+		} else if planTotal > 0 {
+			pct = round2((amt / planTotal) * 100)
 		}
 		buckets = append(buckets, BucketSummary{
 			Bucket:          b,
@@ -277,9 +298,14 @@ func PredictNextMonthWithGoals(wb *WorkbookData, fundPct, funPct, futurePct floa
 		AverageMonthlyExpense: avgExp,
 		AverageMonthlyIncome:  avgInc,
 		RecommendedBudget:     round2(totalPred * 1.05),
-		ProjectedSavings:      round2(avgInc - totalPred),
-		BucketBreakdown:       buckets,
-		CategoryPredictions:   catPreds,
-		MonthsAnalyzed:        n,
+		// Future You is money set aside, so only Fundamentals and Fun count against income.
+		ProjectedSavings:    round2(avgInc - bucketTotals["Fundamentals"] - bucketTotals["Fun Bucket"]),
+		BucketBreakdown:     buckets,
+		CategoryPredictions: catPreds,
+		MonthsAnalyzed:      n,
+		PredictedSavings:    round2(savings),
+		LowTotalExpense:     round2(lowTotal),
+		HighTotalExpense:    round2(highTotal),
+		AccuracyPct:         accuracy,
 	}
 }

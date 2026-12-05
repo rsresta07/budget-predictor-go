@@ -27,8 +27,9 @@ Authoritative rules for the Go REST API.
 - **B-6** Budget months are real Nepali (BS) calendar months (29–32 days), derived only from the `bs` package. A month's `name` is always the canonical label `<Month> <BS year>` (e.g. `Mangsir 2083`) and its dates are `bs.Month.Range()`. `EnsureCurrentMonths` (`cmd/month_sync.go`) auto-creates every month up to the current one and carries over the previous month's closing balance, budget, bucket split and account balances. Never reintroduce an English start-day setting, and never accept a free-text month name or dates from the client. `users.budget_start_day` is legacy and unused.
 - **B-7** Verify every change with `go vet ./... && go test ./... && go build ./...` from `budget-predictor-api/`.
 - **B-8** Any handler that rewrites child rows (`month_incomes`, `month_expenses`, `month_accounts`) must first prove the parent month belongs to the JWT user (e.g. check `RowsAffected` of the scoped `UPDATE`) and propagate every SQL error; never discard `tx.Exec` errors.
-- **B-10** Account balances may be in a foreign currency. Any server-side total over `month_accounts` must convert with `exchange_rates` (see `toNPR` / the SQL joins in `cmd/planner.go`), never `SUM(amount)` alone. A PUT that omits an account's currency must keep its stored currency.
 - **B-9** Changes to `bs/` month-length data must be cross-checked against an independent BS converter for every month start; `go test ./bs/...` must pass.
+- **B-10** Account balances may be in a foreign currency. Any server-side total over `month_accounts` must convert with `exchange_rates` (see `toNPR` / the SQL joins in `cmd/planner.go`), never `SUM(amount)` alone. A PUT that omits an account's currency must keep its stored currency.
+- **B-11** Future You is savings, not spending: it is excluded from predicted expense, anomaly detection and the spending backtest. `UpdateBudgetMonth` calls `syncGoalDeposits`, so a Future You expense named like a savings goal moves that goal's `collected_total` by the change (never below 0). Every change to `collected_total` must go through `moveGoal` (or write a `savings_ledger` row) so net worth history stays right. Recurring Future You rules also move goals (`applyItems`). Do not duplicate this in the client.
 
 ---
 
@@ -47,4 +48,5 @@ Authoritative rules for the Go REST API.
 | `category_allowances` | Per-user monthly limit per category; `rollover` carries unspent money forward from the month the limit was created (never carries overspend) |
 | `debts` / `debt_balances` | Loans and their balance per Nepali month; liabilities for a month = latest `debt_balances` row at or before the month start |
 | `spend_tags` | Tagged spend entries (`#dashain`) totalled across categories and months |
+| `savings_ledger` | Every movement of a goal (`deposit` from a month save, `recurring`, `manual` edit, `backfill`) against a Nepali month start; a month's goal total = today's `collected_total` minus movements after it (`savingsAt`) |
 | `savings_plans` | Goal items — target, collected, type, remarks |

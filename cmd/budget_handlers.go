@@ -4,12 +4,16 @@ import (
 	"budget-predictor/bs"
 	"budget-predictor/db"
 	"budget-predictor/xlsx"
+	"database/sql"
+	"errors"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
 	"unicode"
 
+	"github.com/jmoiron/sqlx"
 	"github.com/labstack/echo/v4"
 )
 
@@ -656,6 +660,16 @@ func UpdateBudgetMonthHandler(c echo.Context) error {
 			return fail(err)
 		}
 	}
+	// A Future You expense named like a savings goal is a deposit into it: move the goal by the change.
+	newFuture := map[string]float64{}
+	for _, k := range expenseOrder {
+		if e := expenses[k]; e.Bucket == "Future You" {
+			newFuture[strings.ToLower(e.Category)] += e.Amount
+		}
+	}
+	if err := syncGoalDeposits(tx, userID, monthID, newFuture); err != nil {
+		return fail(err)
+	}
 	if _, err := tx.Exec(`DELETE FROM month_expenses WHERE month_id = $1`, monthID); err != nil {
 		return fail(err)
 	}
@@ -694,6 +708,39 @@ func UpdateBudgetMonthHandler(c echo.Context) error {
 		return fail(err)
 	}
 	return c.JSON(http.StatusOK, map[string]string{"status": "updated"})
+}
+
+// syncGoalDeposits compares the month's stored Future You rows with the incoming ones and applies the
+// difference to savings goals of the same name (case-insensitive), so every way of saving a month
+// keeps the Savings page in step. A goal never goes below zero.
+func syncGoalDeposits(tx *sqlx.Tx, userID, monthID string, incoming map[string]float64) error {
+	var old []struct {
+		Category string  `db:"category"`
+		Amount   float64 `db:"amount"`
+	}
+	if err := tx.Select(&old, `SELECT category, amount FROM month_expenses WHERE month_id = $1 AND bucket = 'Future You'`, monthID); err != nil {
+		return err
+	}
+	delta := map[string]float64{}
+	for _, o := range old {
+		delta[strings.ToLower(o.Category)] -= o.Amount
+	}
+	for k, v := range incoming {
+		delta[k] += v
+	}
+	start, err := monthStartOf(tx, monthID)
+	if err != nil {
+		return err
+	}
+	for name, d := range delta {
+		if math.Abs(d) < 0.005 {
+			continue
+		}
+		if err := moveGoal(tx, userID, name, start, d, "deposit"); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func hasAlphanumeric(s string) bool {
@@ -907,7 +954,16 @@ func UpsertSavingsPlanHandler(c echo.Context) error {
 		return c.JSON(http.StatusBadRequest, map[string]string{"error": "amounts must be non-negative"})
 	}
 
-	_, err := db.DB.Exec(`
+	tx, err := db.DB.Beginx()
+	if err != nil {
+		return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
+	}
+	defer func() { _ = tx.Rollback() }()
+	var before float64
+	if err := tx.Get(&before, `SELECT collected_total FROM savings_plans WHERE user_id = $1 AND name = $2 FOR UPDATE`, userID, name); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
+	}
+	if _, err := tx.Exec(`
 		INSERT INTO savings_plans (user_id, name, target_amount, collected_total, type, remarks)
 		VALUES ($1, $2, $3, $4, $5, $6)
 		ON CONFLICT (user_id, name) DO UPDATE
@@ -916,8 +972,17 @@ func UpsertSavingsPlanHandler(c echo.Context) error {
 		    type = EXCLUDED.type,
 		    remarks = EXCLUDED.remarks`,
 		userID, name, req.TargetAmount, req.CollectedTotal, planType, strings.TrimSpace(req.Remarks),
-	)
-	if err != nil {
+	); err != nil {
+		return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
+	}
+	// A hand edit of the collected amount is a movement in the current month.
+	if d := req.CollectedTotal - before; math.Abs(d) >= 0.005 {
+		if _, err := tx.Exec(`INSERT INTO savings_ledger (user_id, name, month_start, delta, kind) VALUES ($1, $2, $3, $4, 'manual')`,
+			userID, name, monthStartFor(time.Now()).Format(dateLayout), d); err != nil {
+			return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		}
+	}
+	if err := tx.Commit(); err != nil {
 		return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
 	}
 
@@ -936,8 +1001,10 @@ func DeleteSavingsPlanHandler(c echo.Context) error {
 		return c.JSON(http.StatusBadRequest, map[string]string{"error": "name is required"})
 	}
 
-	_, err := db.DB.Exec(`DELETE FROM savings_plans WHERE user_id = $1 AND name = $2`, userID, name)
-	if err != nil {
+	if _, err := db.DB.Exec(`DELETE FROM savings_ledger WHERE user_id = $1 AND LOWER(name) = LOWER($2)`, userID, name); err != nil {
+		return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
+	}
+	if _, err := db.DB.Exec(`DELETE FROM savings_plans WHERE user_id = $1 AND name = $2`, userID, name); err != nil {
 		return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
 	}
 

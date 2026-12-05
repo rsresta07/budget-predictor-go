@@ -24,15 +24,15 @@ type AccountBalance struct {
 }
 
 type MonthlySheet struct {
-	Month            string            `json:"month"`
-	StartingBalance  float64           `json:"starting_balance"`
-	TotalNetIncome   float64           `json:"total_net_income"`
-	Budget           float64           `json:"budget"`
-	TotalAllocated   float64           `json:"total_allocated"`
-	TotalExpense     float64           `json:"total_expense"`
-	Remaining        float64           `json:"remaining"`
-	Expenses         []CategoryExpense `json:"expenses"`
-	Accounts         []AccountBalance  `json:"accounts"`
+	Month           string            `json:"month"`
+	StartingBalance float64           `json:"starting_balance"`
+	TotalNetIncome  float64           `json:"total_net_income"`
+	Budget          float64           `json:"budget"`
+	TotalAllocated  float64           `json:"total_allocated"`
+	TotalExpense    float64           `json:"total_expense"`
+	Remaining       float64           `json:"remaining"`
+	Expenses        []CategoryExpense `json:"expenses"`
+	Accounts        []AccountBalance  `json:"accounts"`
 }
 
 type SavingsPlanItem struct {

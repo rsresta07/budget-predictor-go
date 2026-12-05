@@ -3,6 +3,7 @@ package cmd
 import (
 	"budget-predictor/bs"
 	"budget-predictor/db"
+	"math"
 	"net/http"
 	"regexp"
 	"sort"
@@ -137,12 +138,16 @@ type NetWorthPoint struct {
 	StartDate   string  `json:"start_date" db:"start_date"`
 	Assets      float64 `json:"assets" db:"assets"`
 	Liabilities float64 `json:"liabilities" db:"liabilities"`
-	NetWorth    float64 `json:"net_worth" db:"-"`
+	// Savings is what the savings goals held at the start of that month, rebuilt from the savings ledger.
+	Savings float64 `json:"savings" db:"-"`
+	// Unassigned is income the month sheet holds that no account balance reflects yet (newest point only).
+	Unassigned float64 `json:"unassigned" db:"-"`
+	NetWorth   float64 `json:"net_worth" db:"-"`
 	// Unconverted is true when an account is held in a currency with no known rate; it is left out of Assets.
 	Unconverted bool `json:"unconverted" db:"unconverted"`
 }
 
-// GetNetWorthHandler returns assets (account balances) minus debts for up to the last 12 started months, oldest first.
+// GetNetWorthHandler returns assets (account balances) plus current savings-goal money, minus debts, for up to the last 12 started months, oldest first.
 func GetNetWorthHandler(c echo.Context) error {
 	userID, ok := uid(c)
 	if !ok {
@@ -173,8 +178,36 @@ func GetNetWorthHandler(c echo.Context) error {
 		) t ORDER BY sd`, userID, now.Format(dateLayout)); err != nil {
 		return fail(c, err)
 	}
+	if n := len(points); n > 0 {
+		var closing float64
+		if err := db.DB.Get(&closing, `
+			SELECT m.starting_balance + m.total_net_income - COALESCE((SELECT SUM(e.amount) FROM month_expenses e WHERE e.month_id = m.id), 0)
+			FROM budget_months m WHERE m.user_id = $1 AND m.start_date <= $2 ORDER BY m.start_date DESC LIMIT 1`,
+			userID, now.Format(dateLayout)); err != nil {
+			return fail(c, err)
+		}
+		if gap := closing - points[n-1].Assets; gap > 0 && !points[n-1].Unconverted {
+			points[n-1].Unassigned = math.Round(gap*100) / 100
+		}
+		var total float64
+		if err := db.DB.Get(&total, `SELECT COALESCE(SUM(collected_total), 0) FROM savings_plans WHERE user_id = $1`, userID); err != nil {
+			return fail(c, err)
+		}
+		var ledger []ledgerRow
+		if err := db.DB.Select(&ledger, `SELECT month_start, delta FROM savings_ledger WHERE user_id = $1`, userID); err != nil {
+			return fail(c, err)
+		}
+		// Each month shows what the goals held then: today's total minus movements recorded since.
+		for i := range points {
+			start, err := time.Parse(dateLayout, points[i].StartDate)
+			if err != nil {
+				return fail(c, err)
+			}
+			points[i].Savings = savingsAt(total, ledger, start)
+		}
+	}
 	for i := range points {
-		points[i].NetWorth = points[i].Assets - points[i].Liabilities
+		points[i].NetWorth = points[i].Assets + points[i].Unassigned + points[i].Savings - points[i].Liabilities
 	}
 	return c.JSON(http.StatusOK, points)
 }
