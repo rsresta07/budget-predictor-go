@@ -2,6 +2,8 @@ package db
 
 import (
 	"log"
+	"os"
+	"strings"
 
 	"golang.org/x/crypto/bcrypt"
 )
@@ -39,30 +41,32 @@ func SeedDefaultCategoriesForUser(userID string) {
 	}
 }
 
+// Seed creates the optional first user from SEED_USER_EMAIL / SEED_USER_PASSWORD and
+// makes sure default categories exist. With no seed credentials configured it does nothing.
 func Seed() {
-	// 1. Create a Default User
-	email := "rsresta07@gmail.com"
-	password := "Password123" // Change this!
+	email := strings.ToLower(strings.TrimSpace(os.Getenv("SEED_USER_EMAIL")))
+	password := os.Getenv("SEED_USER_PASSWORD")
+	if email == "" || password == "" {
+		log.Println("SEED_USER_EMAIL / SEED_USER_PASSWORD not set; skipping seed user")
+		return
+	}
 
 	var userID string
-	err := DB.Get(&userID, "SELECT id FROM users WHERE email = $1", email)
-
+	err := DB.Get(&userID, "SELECT id FROM users WHERE LOWER(email) = $1", email)
 	if err != nil {
-		// User doesn't exist, let's create them
-		hashedPassword, _ := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
-
+		hashedPassword, hashErr := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
+		if hashErr != nil {
+			log.Fatal("Could not hash seed password:", hashErr)
+		}
 		err = DB.QueryRow(
 			"INSERT INTO users (email, password_hash) VALUES ($1, $2) RETURNING id",
 			email, string(hashedPassword),
 		).Scan(&userID)
-
 		if err != nil {
 			log.Fatal("Could not seed user:", err)
 		}
-		log.Println("✅ Seeded user:", email)
+		log.Println("Seeded user:", email)
 	}
 
-	// 2. Standard Categories for TF-IDF Matching
 	SeedDefaultCategoriesForUser(userID)
-	log.Println("✅ Default categories ready for NLP matching")
 }

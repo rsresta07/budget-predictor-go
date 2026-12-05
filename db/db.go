@@ -21,5 +21,10 @@ func InitDB(dataSourceName string) {
 		log.Fatalln("Database is unreachable:", err)
 	}
 
+	// Keep older databases that never ran migration 00005 working.
+	if _, err = DB.Exec(`ALTER TABLE transactions ADD COLUMN IF NOT EXISTS is_deleted BOOLEAN NOT NULL DEFAULT false`); err != nil {
+		log.Printf("Warning: could not ensure transactions.is_deleted column: %v", err)
+	}
+
 	log.Println("Database connection established")
 }
