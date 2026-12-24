@@ -26,13 +26,13 @@
       "response": []
     },
     {
-      "name": "Transaction",
+      "name": "Add entries",
       "request": {
         "method": "POST",
         "header": [],
         "body": {
           "mode": "raw",
-          "raw": "{\n  \"description\": \"weekend netflix subscription pos debit\",\n  \"amount\": 1500.00,\n  \"date\": \"2026-05-15\",\n  \"user_id\": \"86cea1fd-203a-4b01-8263-1eaea8266fd6\"\n}",
+          "raw": "{\n  \"entries\": [\n    {\n      \"kind\": \"expense\",\n      \"category\": \"Groceries\",\n      \"name\": \"Vegetables\",\n      \"amount\": 450,\n      \"date\": \"2026-12-24\"\n    }\n  ]\n}",
           "options": {
             "raw": {
               "language": "json"
@@ -40,14 +40,14 @@
           }
         },
         "url": {
-          "raw": "http://localhost:8080/transactions",
+          "raw": "http://localhost:8080/entries",
           "protocol": "http",
           "host": [
             "localhost"
           ],
           "port": "8080",
           "path": [
-            "transactions"
+            "entries"
           ]
         }
       },

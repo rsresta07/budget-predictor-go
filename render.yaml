@@ -1,0 +1,30 @@
+# Render blueprint for the free plan. Steps: ../DEPLOY.md
+services:
+  - type: web
+    name: budget-predictor-api
+    runtime: go
+    plan: free
+    region: singapore
+    buildCommand: go build -tags netgo -ldflags '-s -w' -o app .
+    startCommand: ./app
+    healthCheckPath: /health
+    envVars:
+      - key: TZ
+        value: Asia/Kathmandu
+      - key: RATE_LIMIT_PER_REQUEST
+        value: "10"
+      - key: DB_PORT
+        value: "5432"
+      - key: JWT_SECRET
+        generateValue: true
+      # Render asks for these when you create the service.
+      - key: DB_HOST
+        sync: false
+      - key: DB_USER
+        sync: false
+      - key: DB_PASSWORD
+        sync: false
+      - key: DB_NAME
+        sync: false
+      - key: GOOGLE_CLIENT_ID
+        sync: false

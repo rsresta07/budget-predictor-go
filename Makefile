@@ -7,14 +7,12 @@ else
 	RM := rm -f
 endif
 
-# Migrations are goose files in ./migration. The connection string is read from
-# .env (DATABASE_URL), or from the environment if it is already set.
+# Migrations are goose files in ./migration. The API applies them itself when it starts; the targets
+# below are for doing it by hand. Connection settings come from DB_* in .env.
 GOOSE ?= $(shell command -v goose 2>/dev/null || echo $(HOME)/go/bin/goose)
 MIGRATION_DIR := migration
-DB_URL = $(or $(DATABASE_URL),$(shell grep -E '^DATABASE_URL=' .env 2>/dev/null | head -n1 | cut -d= -f2-))
-# goose talks to Postgres over a unix socket unless a host is given, while the API uses TCP.
-# Add the same host the API uses when the URL does not name one.
-GOOSE_URL = $(if $(findstring host=,$(DB_URL)),$(DB_URL),$(if $(findstring ://,$(DB_URL)),$(DB_URL),$(DB_URL) host=127.0.0.1))
+env_value = $(shell grep -E '^$(1)=' .env 2>/dev/null | head -n1 | cut -d= -f2-)
+GOOSE_RUN = PGHOST='$(call env_value,DB_HOST)' PGPORT='$(call env_value,DB_PORT)' PGUSER='$(call env_value,DB_USER)' PGPASSWORD='$(call env_value,DB_PASSWORD)' PGDATABASE='$(call env_value,DB_NAME)' PGSSLMODE='$(or $(call env_value,DB_SSLMODE),prefer)' $(GOOSE) -dir $(MIGRATION_DIR) postgres ""
 WEB_DIR := ../budget-predictor-next
 
 
@@ -32,7 +30,7 @@ all: build test lint
 
 .PHONY: configure
 configure:
-	@test -f .env || (cp .env.example .env && echo "created .env from .env.example - edit DATABASE_URL and JWT_SECRET")
+	@test -f .env || (cp .env.example .env && echo "created .env from .env.example - edit DB_*, JWT_SECRET and GOOGLE_CLIENT_ID")
 	go mod download
 	go mod tidy
 
@@ -77,20 +75,17 @@ lint.static:
 
 .PHONY: migrate
 migrate:
-	@test -n "$(DB_URL)" || (echo "DATABASE_URL is not set (put it in .env)" && exit 1)
-	$(GOOSE) -dir $(MIGRATION_DIR) postgres "$(GOOSE_URL)" up
+	@$(GOOSE_RUN) up
 
 
 .PHONY: migration_down
 migration_down:
-	@test -n "$(DB_URL)" || (echo "DATABASE_URL is not set (put it in .env)" && exit 1)
-	$(GOOSE) -dir $(MIGRATION_DIR) postgres "$(GOOSE_URL)" down
+	@$(GOOSE_RUN) down
 
 
 .PHONY: migration_status
 migration_status:
-	@test -n "$(DB_URL)" || (echo "DATABASE_URL is not set (put it in .env)" && exit 1)
-	$(GOOSE) -dir $(MIGRATION_DIR) postgres "$(GOOSE_URL)" status
+	@$(GOOSE_RUN) status
 
 
 # --------------------------------------------------
@@ -101,15 +96,6 @@ migration_status:
 migration_generate:
 	@test -n "$(name)" || (echo "usage: make migration_generate name=add_something" && exit 1)
 	$(GOOSE) -dir $(MIGRATION_DIR) create -s $(name) sql
-
-
-# --------------------------------------------------
-# Seeder: the default user is created on startup from
-# SEED_USER_EMAIL / SEED_USER_PASSWORD in .env (skipped when unset).
-# --------------------------------------------------
-
-.PHONY: seeder
-seeder: run
 
 
 # --------------------------------------------------

@@ -11,25 +11,34 @@ Authoritative rules for the Go REST API.
 | Language | Go 1.25+ |
 | HTTP Framework | Echo v4 (`github.com/labstack/echo/v4`) |
 | Database | PostgreSQL via `sqlx` (`github.com/jmoiron/sqlx`) + `lib/pq` |
-| Auth | JWT (`github.com/golang-jwt/jwt/v5`) + bcrypt |
-| Packages | `cmd/` handlers, `bs/` Nepali (Bikram Sambat) calendar, `db/` connection & seeding, `nlp/` categorization, `xlsx/` parser & predictor |
+| Auth | Google sign-in only (`cmd/google_auth.go`, ID token checked against Google's keys); session is a JWT (`github.com/golang-jwt/jwt/v5`) in an HttpOnly `token` cookie |
+| Packages | `cmd/` handlers, `bs/` Nepali (Bikram Sambat) calendar, `cashew/` Cashew file reader, `db/` connection & seeding, `migration/` embedded goose files, `nlp/` categorization, `xlsx/` parser, predictor & outlook |
 | Config | `.env` loaded by `loadEnvFile()` in `env.go`; template at `.env.example` |
 
 ---
 
 ## 2. BACKEND RULES
 
-- **B-1** All `/transactions`, `/budget`, and `/xlsx` routes MUST be protected by `cmd.JWTMiddleware` and scoped to `user_id` from the JWT context. Never trust `user_id` from the request body or query string.
+- **B-1** Every route except `/health`, `/auth/*` and `/logout` MUST be protected by `cmd.JWTMiddleware` and scoped to `user_id` from the JWT context. Never trust `user_id` from the request body or query string.
 - **B-2** `xlsx/` package must remain dependency-free (stdlib only: `archive/zip`, `encoding/xml`). Do not add third-party xlsx libraries.
 - **B-3** Test `xlsx/` changes against `../Budget Tracking.xlsx`: `go test -v ./xlsx/...`.
-- **B-4** Never hardcode secrets. All sensitive config (`DATABASE_URL`, `JWT_SECRET`, `SEED_USER_EMAIL`, `SEED_USER_PASSWORD`, `BUDGET_XLSX_PATH`) comes from environment variables loaded via `.env`.
-- **B-5** Fatal startup if `DATABASE_URL` or `JWT_SECRET` is missing. No silent fallback to hardcoded values.
+- **B-4** Never hardcode secrets. Config comes from the environment (`.env` locally, the host's settings in production) and every name is listed in `.env.example`: `PORT`, `TZ`, `RATE_LIMIT_PER_REQUEST`, `DB_HOST`, `DB_PORT`, `DB_USER`, `DB_PASSWORD`, `DB_NAME`, `JWT_SECRET`, `GOOGLE_CLIENT_ID`. Optional and left out of the template: `DB_SSLMODE` (TLS is required unless the host is this machine), `ALLOWED_ORIGINS`, `BACKUP_DIR`. The Google client secret is not used; never ask for or store it.
+- **B-5** Fatal startup if `DB_HOST`, `DB_USER`, `DB_NAME` or `JWT_SECRET` is missing. No silent fallback to hardcoded values.
 - **B-6** Budget months are real Nepali (BS) calendar months (29–32 days), derived only from the `bs` package. A month's `name` is always the canonical label `<Month> <BS year>` (e.g. `Mangsir 2083`) and its dates are `bs.Month.Range()`. `EnsureCurrentMonths` (`cmd/month_sync.go`) auto-creates every month up to the current one and carries over the previous month's closing balance, budget, bucket split and account balances. Never reintroduce an English start-day setting, and never accept a free-text month name or dates from the client. `users.budget_start_day` is legacy and unused.
 - **B-7** Verify every change with `go vet ./... && go test ./... && go build ./...` from `budget-predictor-api/`.
 - **B-8** Any handler that rewrites child rows (`month_incomes`, `month_expenses`, `month_accounts`) must first prove the parent month belongs to the JWT user (e.g. check `RowsAffected` of the scoped `UPDATE`) and propagate every SQL error; never discard `tx.Exec` errors.
 - **B-9** Changes to `bs/` month-length data must be cross-checked against an independent BS converter for every month start; `go test ./bs/...` must pass.
 - **B-10** Account balances may be in a foreign currency. Any server-side total over `month_accounts` must convert with `exchange_rates` (see `toNPR` / the SQL joins in `cmd/planner.go`), never `SUM(amount)` alone. A PUT that omits an account's currency must keep its stored currency.
-- **B-11** Future You is savings, not spending: it is excluded from predicted expense, anomaly detection and the spending backtest. `UpdateBudgetMonth` calls `syncGoalDeposits`, so a Future You expense named like a savings goal moves that goal's `collected_total` by the change (never below 0). Every change to `collected_total` must go through `moveGoal` (or write a `savings_ledger` row) so net worth history stays right. Recurring Future You rules also move goals (`applyItems`). Do not duplicate this in the client.
+- **B-11** Future You is savings, not spending: it is excluded from predicted expense, anomaly detection and the spending backtest. `UpdateBudgetMonth` calls `syncGoalDeposits`, so a Future You expense named like a savings goal moves that goal's `collected_total` by the change (never below 0). Every change to `collected_total` must go through `moveGoal` (or write a `savings_ledger` row) so net worth history stays right. Recurring Future You rules also move goals (`applyItems`). Moving money between an account and a goal goes through `MoveGoalMoneyHandler` (`cmd/goal_move.go`), which updates account, goal and month sheet in one transaction; never adjust only one of them. Do not duplicate this in the client.
+- **B-12** Shared budgets: `JWTMiddleware` sets `actor_id` (the signed-in person), `workspace_id` and `user_id`. `user_id` becomes the owner's id only when `X-Workspace` names an owner who listed the caller in `household_members`; otherwise the request is 403. Paths in `personalPath` (`/settings`, `/import`, `/household`, `/me`) always keep `user_id` = actor. Only the owner may add members. `UpdateBudgetMonth` writes `entry_log` rows (`logEntries`, actor + delta per category/bucket) so `/household/activity` can show who spent what; Future You deltas are reported as Saved, never Spent.
+- **B-13** Forecasts live in `xlsx/`. Next month (`predictor.go`) is the average of the last six months with festival months at their ordinary level (`season.go`), plus the festival extra, bills with a rule and planned costs. This month (`outlook.go`) is what is spent plus the usual rest. Pay is `income.go`. Do not add a method, blend or LLM to the arithmetic unless a month-by-month replay on real history, where each month sees only earlier ones, shows a smaller miss; the plain average did as well as or better than the blends tried.
+- **B-14** Backups: `BACKUP_DIR` (default `backups/`) holds `<userid>/` files at mode 0600; `user_settings.backup_enabled` is per user and defaults on; the scheduler must skip users who turned it off. Endpoints: `GET/PUT /settings/backup`, `POST /settings/backup/run`, `GET /settings/backup/files/:name`. On a host with a temporary disk (Render free) these files vanish on restart, so the JSON export stays the real backup.
+- **B-15** Every add, edit or delete of an entry goes through `applyEntry` (`cmd/entries.go`) inside one transaction, so the month sheet, account balances (that month and later ones), goals and `entry_log` move together and a delete restores them exactly. Never write a `linked` transaction or change those tables for an entry from another path. `linked = false` rows (bank CSV) are only listed and never counted. A refund is a negative expense and may not exceed what was spent.
+- **B-16** Income is steady pay, not a forecast: `income.go` finds each source's usual level, takes a raise at once and ignores a one-off bonus. `income_steady` tells the UI. Pay not received yet may count towards the month's end result, never towards `safe_to_spend`.
+- **B-17** Cashew has no API. `cashew/` reads its exported SQLite file; `/import/cashew/preview` writes nothing. Imported months carry `budget_months.source = 'cashew'`; importing again refreshes only those, and any change made in the app clears the mark so the user's edits are never overwritten.
+- **B-18** Migrations in `migration/` are embedded and applied at startup. Only add new numbered files, never edit an applied one, and keep them additive.
+- **B-19** Time of year: `seasonalFactor` needs the same month in both of the last two years, on today's scale and standing out the same way. Dashain and Tihar move between Ashwin and Kartik, so they come from `bs.Month.Festival()` and never from "same month last year". When the official calendar for a year is out, correct `festivalDays`; the test checks the dates against the moon.
+- **B-20** Planned one-time costs (`cmd/planned.go`, table `planned_costs`): counted in full in their month until paid, kept back from `safe_to_spend`, and left out of what is usual once paid. A plan is open while its `entry_id` entry is missing or deleted, so deleting the entry brings it back. After its month it is `overdue` and not counted. Savings cannot be planned here; use goals.
 
 ---
 
@@ -37,9 +46,9 @@ Authoritative rules for the Go REST API.
 
 | Table | Description |
 |---|---|
-| `users` | Auth — `email`, `password_hash` |
-| `categories` | NLP categories — per user or default |
-| `transactions` | Legacy per-transaction log |
+| `users` | Google account — `email`, name, picture, Google id. `password_hash` is legacy and unused |
+| `categories` | Per-user categories with `icon` (emoji), `color` and `bucket` |
+| `transactions` | Every entry: `kind` (expense, income, transfer), category, `account`, `to_account`, `note`, `bucket`, `linked` |
 | `budget_months` | Nepali monthly sheet — canonical BS name, calendar dates, starting (carried-over) balance, income, budget, goal bucket % |
 | `month_expenses` | Category expense rows per month per bucket |
 | `month_accounts` | Per-account wallet/bank balance per month, held in `currency` (default `NPR`) |
@@ -49,4 +58,8 @@ Authoritative rules for the Go REST API.
 | `debts` / `debt_balances` | Loans and their balance per Nepali month; liabilities for a month = latest `debt_balances` row at or before the month start |
 | `spend_tags` | Tagged spend entries (`#dashain`) totalled across categories and months |
 | `savings_ledger` | Every movement of a goal (`deposit` from a month save, `recurring`, `manual` edit, `backfill`) against a Nepali month start; a month's goal total = today's `collected_total` minus movements after it (`savingsAt`) |
+| `household_members` | `owner_id` shares their budget with `member_id` (existing accounts only) |
+| `entry_log` | Who changed which category/bucket in a month and by how much (`actor_id`, `delta`) |
+| `user_settings` | Per-user switches: `backup_enabled`, `last_backup_at` |
+| `planned_costs` | One-time costs expected in a Nepali month (`month_start`); `entry_id` is the entry that paid it |
 | `savings_plans` | Goal items — target, collected, type, remarks |
