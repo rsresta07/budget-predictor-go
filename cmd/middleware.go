@@ -39,7 +39,25 @@ func JWTMiddleware(next echo.HandlerFunc) echo.HandlerFunc {
 		if !ok || userID == "" {
 			return c.JSON(http.StatusUnauthorized, map[string]string{"error": "Invalid token"})
 		}
+		c.Set("actor_id", userID)
 		c.Set("user_id", userID)
+		c.Set("workspace_id", userID)
+
+		// A household member can work inside the owner's budget by naming it in X-Workspace. The
+		// switch only happens when the owner has added them; account-level routes always stay personal.
+		if ws := strings.TrimSpace(c.Request().Header.Get("X-Workspace")); ws != "" && ws != userID {
+			ok, err := isHouseholdMember(ws, userID)
+			if err != nil {
+				return c.JSON(http.StatusInternalServerError, map[string]string{"error": "could not check workspace access"})
+			}
+			if !ok {
+				return c.JSON(http.StatusForbidden, map[string]string{"error": "You do not have access to that budget"})
+			}
+			c.Set("workspace_id", ws)
+			if !personalPath(c.Path()) {
+				c.Set("user_id", ws)
+			}
+		}
 
 		return next(c)
 	}
