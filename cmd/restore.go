@@ -23,6 +23,7 @@ type restoreCounts struct {
 	Allowances   int `json:"allowances"`
 	Tags         int `json:"tags"`
 	Debts        int `json:"debts"`
+	Planned      int `json:"planned"`
 	Skipped      int `json:"skipped"`
 }
 
@@ -43,6 +44,7 @@ func restoreBackup(tx *sqlx.Tx, userID string, doc backupDoc, replace bool) (res
 			`DELETE FROM category_allowances WHERE user_id = $1`,
 			`DELETE FROM spend_tags WHERE user_id = $1`,
 			`DELETE FROM debts WHERE user_id = $1`,
+			`DELETE FROM planned_costs WHERE user_id = $1`,
 			`UPDATE transactions SET is_deleted = true WHERE user_id = $1`,
 		} {
 			if _, err := tx.Exec(q, userID); err != nil {
@@ -51,6 +53,7 @@ func restoreBackup(tx *sqlx.Tx, userID string, doc backupDoc, replace bool) (res
 		}
 	}
 
+	restored := map[[2]string]bool{} // months written here, by first and last day
 	for _, m := range doc.Months {
 		m.Name = trimLabel(m.Name)
 		if m.Name == "" || !validDate(m.StartDate) || !validDate(m.EndDate) {
@@ -97,6 +100,7 @@ func restoreBackup(tx *sqlx.Tx, userID string, doc backupDoc, replace bool) (res
 				return n, err
 			}
 		}
+		restored[[2]string{m.StartDate, m.EndDate}] = true
 		n.Months++
 	}
 
@@ -104,8 +108,8 @@ func restoreBackup(tx *sqlx.Tx, userID string, doc backupDoc, replace bool) (res
 		if trimLabel(s.Name) == "" {
 			continue
 		}
-		res, err := tx.Exec(`INSERT INTO savings_plans (user_id, name, target_amount, collected_total, type, remarks) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (user_id, name) DO NOTHING`,
-			userID, trimLabel(s.Name), s.Target, s.Collected, s.Type, s.Remarks)
+		res, err := tx.Exec(`INSERT INTO savings_plans (user_id, name, target_amount, collected_total, type, remarks, target_date) VALUES ($1, $2, $3, $4, $5, $6, NULLIF($7, '')::date) ON CONFLICT (user_id, name) DO NOTHING`,
+			userID, trimLabel(s.Name), s.Target, s.Collected, s.Type, s.Remarks, s.TargetDate)
 		if err != nil {
 			return n, err
 		}
@@ -189,22 +193,74 @@ func restoreBackup(tx *sqlx.Tx, userID string, doc backupDoc, replace bool) (res
 		n.Debts++
 	}
 
+	for _, l := range doc.Categories {
+		name := trimLabel(l.Name)
+		icon, color, bucket, msg := readLook(l.Icon, l.Color, l.Bucket)
+		if name == "" || msg != "" {
+			continue
+		}
+		if _, err := categoryID(tx, userID, name, bucket); err != nil {
+			return n, err
+		}
+		if _, err := tx.Exec(`UPDATE categories SET icon = CASE WHEN icon = '' THEN $3 ELSE icon END, color = CASE WHEN color = '' THEN $4 ELSE color END,
+			bucket = CASE WHEN bucket = '' THEN $5 ELSE bucket END WHERE user_id = $1 AND LOWER(name) = LOWER($2)`, userID, name, icon, color, bucket); err != nil {
+			return n, err
+		}
+	}
+
+	entryIDs := map[string]string{} // id in the backup -> id here
 	for _, t := range doc.Transactions {
 		desc := trimLabel(t.Description)
-		if desc == "" || !(t.Amount > 0) || !validDate(t.Date) {
+		if t.Kind == "" {
+			t.Kind = "expense" // backups made before entries had a kind
+		}
+		if t.Kind != "expense" && t.Kind != "income" && t.Kind != "transfer" {
 			n.Skipped++
 			continue
 		}
-		res, err := tx.Exec(`
-			INSERT INTO transactions (user_id, category_id, amount, description, transaction_date)
-			SELECT $1::uuid, (SELECT id FROM categories WHERE LOWER(name) = LOWER($5) AND (user_id = $1::uuid OR is_default = true) LIMIT 1), $2::numeric, $3::text, $4::date
-			WHERE NOT EXISTS (SELECT 1 FROM transactions WHERE user_id = $1::uuid AND description = $3::text AND amount = $2::numeric AND transaction_date = $4::date AND is_deleted = false)`,
-			userID, t.Amount, desc, t.Date, t.CategoryName)
+		// Only counted when its month came from this same backup; an existing month was left as it is.
+		linked := false
+		for span := range restored {
+			linked = linked || (t.Linked && t.Date >= span[0] && t.Date <= span[1])
+		}
+		if desc == "" || t.Amount == 0 || (t.Amount < 0 && t.Kind != "expense") || !validDate(t.Date) {
+			n.Skipped++
+			continue
+		}
+		var id string
+		err := tx.Get(&id, `
+			INSERT INTO transactions (user_id, category_id, amount, description, transaction_date, kind, account, to_account, note, bucket, linked, created_at)
+			SELECT $1::uuid, (SELECT id FROM categories WHERE LOWER(name) = LOWER($5) AND user_id = $1::uuid LIMIT 1), $2::numeric, $3::text, $4::date,
+			       $6::text, $7::text, $8::text, $9::text, $10::text, $11::bool, clock_timestamp()
+			WHERE NOT EXISTS (SELECT 1 FROM transactions WHERE user_id = $1::uuid AND description = $3::text AND amount = $2::numeric AND transaction_date = $4::date AND is_deleted = false AND created_at < now())
+			RETURNING id`, // now() is when this restore began: two equal coffees in one backup are two entries
+			userID, t.Amount, desc, t.Date, t.CategoryName, t.Kind, trimLabel(t.Account), trimLabel(t.ToAccount), t.Note, t.Bucket, linked)
+		if errors.Is(err, errNoRows) {
+			continue // already here
+		}
+		if err != nil {
+			return n, err
+		}
+		entryIDs[t.ID] = id
+		n.Transactions++
+	}
+
+	for _, p := range doc.Planned {
+		p.Name, p.Category = trimLabel(p.Name), trimLabel(p.Category)
+		paidBy, paid := entryIDs[p.PaidBy]
+		if p.Name == "" || p.Category == "" || !validBucket(p.Bucket) || !(p.Amount > 0) || !validDate(p.MonthStart) || (p.PaidBy != "" && !paid) {
+			n.Skipped++
+			continue
+		}
+		res, err := tx.Exec(`INSERT INTO planned_costs (user_id, name, category, bucket, amount, month_start, entry_id)
+			SELECT $1::uuid, $2::text, $3::text, $4::text, $5::numeric, $6::date, NULLIF($7::text, '')::uuid
+			WHERE NOT EXISTS (SELECT 1 FROM planned_costs WHERE user_id = $1::uuid AND name = $2::text AND category = $3::text AND amount = $5::numeric AND month_start = $6::date AND created_at < now())`,
+			userID, p.Name, p.Category, p.Bucket, p.Amount, p.MonthStart, paidBy)
 		if err != nil {
 			return n, err
 		}
 		if k, _ := res.RowsAffected(); k > 0 {
-			n.Transactions++
+			n.Planned++
 		}
 	}
 	return n, nil

@@ -15,6 +15,7 @@ import (
 
 	"github.com/jmoiron/sqlx"
 	"github.com/labstack/echo/v4"
+	"github.com/lib/pq"
 )
 
 type IncomeItem struct {
@@ -86,14 +87,34 @@ func GetBudgetWorkspaceHandler(c echo.Context) error {
 		return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
 	}
 
+	planned, err := loadPlanned(userID, now)
+	if err != nil {
+		return fail(c, err)
+	}
+	oneOffs, err := loadOneOffs(userID)
+	if err != nil {
+		return fail(c, err)
+	}
 	var wbMonths []xlsx.MonthlySheet
+	if err := populateMonths(months, now); err != nil {
+		return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
+	}
 	for i := range months {
-		populateMonthDetails(&months[i], now)
 		var totalExp float64
 		for _, e := range months[i].Expenses {
 			totalExp += e.Amount
 		}
+		bySource := make(map[string]float64, len(months[i].Incomes))
+		for _, in := range months[i].Incomes {
+			bySource[strings.ToLower(in.Source)] += in.Amount
+		}
+		var festive float64
+		if start, err := time.Parse(dateLayout, months[i].StartDate); err == nil {
+			festive, _ = bs.Containing(start).Festival()
+		}
 		wbMonths = append(wbMonths, xlsx.MonthlySheet{
+			Festive:         festive,
+			OneOffs:         oneOffs[months[i].ID],
 			Month:           months[i].Name,
 			StartingBalance: months[i].StartingBalance,
 			TotalNetIncome:  months[i].TotalNetIncome,
@@ -102,6 +123,7 @@ func GetBudgetWorkspaceHandler(c echo.Context) error {
 			Remaining:       months[i].TotalNetIncome - totalExp,
 			Expenses:        months[i].Expenses,
 			Accounts:        months[i].Accounts,
+			Incomes:         bySource,
 		})
 	}
 
@@ -136,11 +158,46 @@ func GetBudgetWorkspaceHandler(c echo.Context) error {
 	if len(finished) >= 2 {
 		forecastMonths = finished
 	}
-	prediction := xlsx.PredictNextMonthWithGoals(&xlsx.WorkbookData{
-		Months: forecastMonths,
-		Plan:   plans,
-	}, fundPct, funPct, futurePct)
-	prediction.NextMonth = bs.Containing(now).Next().Label()
+	var rules []RecurringItem
+	if err := db.DB.Select(&rules, `SELECT `+recurringColumns+` FROM recurring_items WHERE user_id = $1`, userID); err != nil {
+		return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
+	}
+	current := bs.Containing(now)
+	var running *xlsx.MonthlySheet
+	for i := range months {
+		if months[i].IsCurrent {
+			running = &wbMonths[i]
+		}
+	}
+	forecast := func(target bs.Month) xlsx.BudgetPrediction {
+		known := make([]xlsx.KnownItem, 0, len(rules))
+		for _, r := range rules {
+			known = append(known, xlsx.KnownItem{Name: r.Name, Bucket: r.Bucket, Income: r.Kind == "income", Amount: r.postingAmount(target)})
+		}
+		share, festival := target.Festival()
+		return xlsx.Predict(&xlsx.WorkbookData{Months: forecastMonths, Plan: plans}, xlsx.Options{
+			Target: target.Label(), FundPct: fundPct, FunPct: funPct, FuturePct: futurePct, Known: known, Current: running,
+			Planned: plannedFor(planned, target), Festive: share, Festival: festival,
+		})
+	}
+	prediction := forecast(current.Next())
+
+	// How this month is likely to end: spent so far plus the usual rest.
+	var outlook *xlsx.Outlook
+	for i := range months {
+		if !months[i].IsCurrent {
+			continue
+		}
+		forecastMonths = finished // this month must not predict itself
+		usual := forecast(current)
+		o := xlsx.ProjectMonth(wbMonths[i], usual, months[i].Days, months[i].DaysLeft, months[i].GoalFuturePct)
+		outlook = &o
+	}
+
+	looks, err := categoryLooks(userID)
+	if err != nil {
+		return fail(c, err)
+	}
 
 	// Rates are advisory here: if they cannot be loaded the page still works in NPR.
 	rates := map[string]float64{baseCurrency: 1}
@@ -152,7 +209,10 @@ func GetBudgetWorkspaceHandler(c echo.Context) error {
 		"months":     months,
 		"plan":       plans,
 		"prediction": prediction,
+		"outlook":    outlook,
 		"rates":      rates,
+		"looks":      looks,
+		"planned":    planned,
 	})
 }
 
@@ -160,30 +220,56 @@ func parsePageLimit(c echo.Context, defaultLimit int) (int, int, int) {
 	return pageArgs(c, defaultLimit)
 }
 
-func populateMonthDetails(m *BudgetMonthDTO, now time.Time) {
-	var incs []IncomeItem
-	_ = db.DB.Select(&incs, `SELECT source, amount FROM month_incomes WHERE month_id = $1 ORDER BY source`, m.ID)
-	if incs == nil {
-		incs = []IncomeItem{}
+// populateMonths loads incomes, expenses and accounts for all months in three queries, however many
+// months there are: with a hosted database every query is a network round trip.
+func populateMonths(months []BudgetMonthDTO, now time.Time) error {
+	ids := make([]string, len(months))
+	at := make(map[string]*BudgetMonthDTO, len(months))
+	for i := range months {
+		m := &months[i]
+		ids[i], at[m.ID] = m.ID, m
+		m.Incomes, m.Expenses, m.Accounts = []IncomeItem{}, []xlsx.CategoryExpense{}, []xlsx.AccountBalance{}
 	}
-	m.Incomes = incs
-
-	var exps []xlsx.CategoryExpense
-	_ = db.DB.Select(&exps, `SELECT category, bucket, amount FROM month_expenses WHERE month_id = $1 ORDER BY bucket, category`, m.ID)
-	if exps == nil {
-		exps = []xlsx.CategoryExpense{}
+	var incs []struct {
+		MonthID string `db:"month_id"`
+		IncomeItem
 	}
-	m.Expenses = exps
-
-	var accs []xlsx.AccountBalance
-	_ = db.DB.Select(&accs, `SELECT account, amount, currency FROM month_accounts WHERE month_id = $1 ORDER BY account`, m.ID)
-	if accs == nil {
-		accs = []xlsx.AccountBalance{}
+	if err := db.DB.Select(&incs, `SELECT month_id, source, amount FROM month_incomes WHERE month_id = ANY($1) ORDER BY source`, pq.Array(ids)); err != nil {
+		return err
 	}
-	m.Accounts = accs
+	for _, r := range incs {
+		at[r.MonthID].Incomes = append(at[r.MonthID].Incomes, r.IncomeItem)
+	}
+	var exps []struct {
+		MonthID string `db:"month_id"`
+		xlsx.CategoryExpense
+	}
+	if err := db.DB.Select(&exps, `SELECT month_id, category, bucket, amount FROM month_expenses WHERE month_id = ANY($1) ORDER BY bucket, category`, pq.Array(ids)); err != nil {
+		return err
+	}
+	for _, r := range exps {
+		at[r.MonthID].Expenses = append(at[r.MonthID].Expenses, r.CategoryExpense)
+	}
+	var accs []struct {
+		MonthID string `db:"month_id"`
+		xlsx.AccountBalance
+	}
+	if err := db.DB.Select(&accs, `SELECT month_id, account, amount, currency FROM month_accounts WHERE month_id = ANY($1) ORDER BY account`, pq.Array(ids)); err != nil {
+		return err
+	}
+	for _, r := range accs {
+		at[r.MonthID].Accounts = append(at[r.MonthID].Accounts, r.AccountBalance)
+	}
+	for i := range months {
+		finishMonth(&months[i], now)
+	}
+	return nil
+}
 
+// finishMonth fills the derived fields.
+func finishMonth(m *BudgetMonthDTO, now time.Time) {
 	var spent float64
-	for _, e := range exps {
+	for _, e := range m.Expenses {
 		spent += e.Amount
 	}
 	m.ClosingBalance = m.StartingBalance + m.TotalNetIncome - spent
@@ -251,8 +337,8 @@ func GetBudgetHistoryHandler(c echo.Context) error {
 	if months == nil {
 		months = []BudgetMonthDTO{}
 	}
-	for i := range months {
-		populateMonthDetails(&months[i], time.Now())
+	if err := populateMonths(months, time.Now()); err != nil {
+		return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
 	}
 
 	return c.JSON(http.StatusOK, map[string]interface{}{
@@ -635,7 +721,7 @@ func UpdateBudgetMonthHandler(c echo.Context) error {
 	res, err := tx.Exec(`
 		UPDATE budget_months
 		SET starting_balance = $1, total_net_income = $2, budget = $3,
-		    goal_fundamentals_pct = $4, goal_fun_pct = $5, goal_future_pct = $6
+		    goal_fundamentals_pct = $4, goal_fun_pct = $5, goal_future_pct = $6, source = ''
 		WHERE id = $7 AND user_id = $8`,
 		req.StartingBalance, totalIncome, req.Budget,
 		req.GoalFundamentalsPct, req.GoalFunPct, req.GoalFuturePct,
@@ -668,6 +754,18 @@ func UpdateBudgetMonthHandler(c echo.Context) error {
 		}
 	}
 	if err := syncGoalDeposits(tx, userID, monthID, newFuture); err != nil {
+		return fail(err)
+	}
+	incomingRows := make([]spendRow, 0, len(expenseOrder))
+	for _, k := range expenseOrder {
+		e := expenses[k]
+		incomingRows = append(incomingRows, spendRow{e.Category, e.Bucket, e.Amount})
+	}
+	actorID, _ := c.Get("actor_id").(string)
+	if actorID == "" {
+		actorID = userID
+	}
+	if err := logEntries(tx, userID, actorID, monthID, incomingRows); err != nil {
 		return fail(err)
 	}
 	if _, err := tx.Exec(`DELETE FROM month_expenses WHERE month_id = $1`, monthID); err != nil {
@@ -897,6 +995,7 @@ type UpsertSavingsPlanRequest struct {
 	TargetAmount   float64 `json:"target_amount"`
 	CollectedTotal float64 `json:"collected_total"`
 	Remarks        string  `json:"remarks"`
+	TargetDate     string  `json:"target_date"` // YYYY-MM-DD or empty
 }
 
 // SavingsSummary covers every goal.
@@ -922,9 +1021,12 @@ func GetSavingsPlansHandler(c echo.Context) error {
 		FROM savings_plans WHERE user_id = $1 AND ($2 = '' OR name ILIKE $3)`, userID, term, likePattern(term)); err != nil {
 		return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
 	}
-	items := []xlsx.SavingsPlanItem{}
-	if err := db.DB.Select(&items, `SELECT name, target_amount, collected_total, type, remarks FROM savings_plans
+	items := []SavingsGoal{}
+	if err := db.DB.Select(&items, `SELECT name, target_amount, collected_total, type, remarks, COALESCE(TO_CHAR(target_date, 'YYYY-MM-DD'), '') AS target_date FROM savings_plans
 		WHERE user_id = $1 AND ($2 = '' OR name ILIKE $3) ORDER BY name LIMIT $4 OFFSET $5`, userID, term, likePattern(term), limit, offset); err != nil {
+		return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
+	}
+	if err := fillGoalPace(userID, items, time.Now()); err != nil {
 		return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
 	}
 	return c.JSON(http.StatusOK, makePage(items, sum.Total, page, limit, SavingsSummary{TotalSaved: sum.Saved, TotalTarget: sum.Target}))
@@ -954,6 +1056,14 @@ func UpsertSavingsPlanHandler(c echo.Context) error {
 		return c.JSON(http.StatusBadRequest, map[string]string{"error": "amounts must be non-negative"})
 	}
 
+	var targetDate interface{}
+	if td := strings.TrimSpace(req.TargetDate); td != "" {
+		if _, err := time.Parse(dateLayout, td); err != nil {
+			return c.JSON(http.StatusBadRequest, map[string]string{"error": "target_date must be YYYY-MM-DD"})
+		}
+		targetDate = td
+	}
+
 	tx, err := db.DB.Beginx()
 	if err != nil {
 		return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
@@ -964,14 +1074,15 @@ func UpsertSavingsPlanHandler(c echo.Context) error {
 		return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
 	}
 	if _, err := tx.Exec(`
-		INSERT INTO savings_plans (user_id, name, target_amount, collected_total, type, remarks)
-		VALUES ($1, $2, $3, $4, $5, $6)
+		INSERT INTO savings_plans (user_id, name, target_amount, collected_total, type, remarks, target_date)
+		VALUES ($1, $2, $3, $4, $5, $6, $7)
 		ON CONFLICT (user_id, name) DO UPDATE
 		SET target_amount = EXCLUDED.target_amount,
 		    collected_total = EXCLUDED.collected_total,
 		    type = EXCLUDED.type,
-		    remarks = EXCLUDED.remarks`,
-		userID, name, req.TargetAmount, req.CollectedTotal, planType, strings.TrimSpace(req.Remarks),
+		    remarks = EXCLUDED.remarks,
+		    target_date = EXCLUDED.target_date`,
+		userID, name, req.TargetAmount, req.CollectedTotal, planType, strings.TrimSpace(req.Remarks), targetDate,
 	); err != nil {
 		return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
 	}

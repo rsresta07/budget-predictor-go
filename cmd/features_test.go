@@ -240,3 +240,74 @@ func TestSavingsAtRebuildsHistory(t *testing.T) {
 		}
 	}
 }
+
+func TestGoalPace(t *testing.T) {
+	dep := map[string]float64{"a": 3000, "b": 0, "c": 6000, "d": 9999}
+	// Newest first; only the last three months count, and a month with no deposit counts as zero.
+	if got, n := goalPace(dep, []string{"a", "b", "c", "d"}); got != 3000 || n != 3 {
+		t.Fatalf("pace = %v over %d months", got, n)
+	}
+	if got, n := goalPace(dep, nil); got != 0 || n != 0 {
+		t.Fatalf("empty = %v %d", got, n)
+	}
+}
+
+func TestDueForBackup(t *testing.T) {
+	now := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+	old := now.Add(-8 * 24 * time.Hour)
+	fresh := now.Add(-2 * 24 * time.Hour)
+	cases := []struct {
+		name    string
+		enabled bool
+		last    *time.Time
+		want    bool
+	}{
+		{"never backed up", true, nil, true},
+		{"week old", true, &old, true},
+		{"recent", true, &fresh, false},
+		{"turned off, never backed up", false, nil, false},
+		{"turned off, week old", false, &old, false},
+	}
+	for _, c := range cases {
+		if got := dueForBackup(c.enabled, c.last, now); got != c.want {
+			t.Errorf("%s: got %v want %v", c.name, got, c.want)
+		}
+	}
+	for _, bad := range []string{"../etc/passwd", "budget-1.json", "budget-20261205-120000.json.tmp", "x/budget-20261205-120000.json"} {
+		if backupFilePattern.MatchString(bad) {
+			t.Errorf("%q must not be accepted as a backup name", bad)
+		}
+	}
+	if !backupFilePattern.MatchString("budget-20261205-120000.json") {
+		t.Error("valid backup name rejected")
+	}
+}
+
+func TestEntryDeltas(t *testing.T) {
+	old := []spendRow{{"Food", "Fundamentals", 100}, {"Trip", "Fun Bucket", 50}}
+	in := []spendRow{{"food", "Fundamentals", 160}, {"Trip", "Fun Bucket", 50}, {"Rent", "Fundamentals", 900}}
+	got := entryDeltas(old, in)
+	want := map[string]float64{"Food": 60, "Rent": 900}
+	if len(got) != len(want) {
+		t.Fatalf("got %v", got)
+	}
+	for _, g := range got {
+		if want[g.Category] != g.Amount {
+			t.Fatalf("unexpected delta %v", g)
+		}
+	}
+	if d := entryDeltas(in, nil); len(d) != 3 || d[0].Amount >= 0 {
+		t.Fatalf("removing rows must log negative deltas: %v", d)
+	}
+}
+
+func TestPersonalPath(t *testing.T) {
+	for p, want := range map[string]bool{
+		"/settings/backup": true, "/import/backup": true, "/household/members": true, "/me": true,
+		"/budget/months": false, "/export": false, "/settingsx": false,
+	} {
+		if personalPath(p) != want {
+			t.Fatalf("%s want %v", p, want)
+		}
+	}
+}

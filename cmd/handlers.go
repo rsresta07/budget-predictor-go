@@ -2,135 +2,38 @@ package cmd
 
 import (
 	"budget-predictor/db"
-	"budget-predictor/nlp"
 	"net/http"
+	"regexp"
 	"strings"
-	"time"
 
 	"github.com/labstack/echo/v4"
 )
 
-type TransactionRequest struct {
-	Description     string  `json:"description"`
-	Amount          float64 `json:"amount"`
-	TransactionDate string  `json:"date"` // format: YYYY-MM-DD
-	UserID          string  `json:"user_id"`
-}
-
-func CreateTransactionHandler(c echo.Context) error {
-	req := new(TransactionRequest)
-	if err := c.Bind(req); err != nil {
-		return c.JSON(http.StatusBadRequest, map[string]string{"error": "invalid request"})
-	}
-
-	// Grab the secure User ID from the JWT token
-	userID, _ := c.Get("user_id").(string)
-	if userID == "" {
-		return c.JSON(http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
-	}
-
-	req.Description = strings.TrimSpace(req.Description)
-	if req.Description == "" {
-		return c.JSON(http.StatusBadRequest, map[string]string{"error": "description is required"})
-	}
-	if req.Amount <= 0 {
-		return c.JSON(http.StatusBadRequest, map[string]string{"error": "amount must be greater than zero"})
-	}
-	if _, err := time.Parse("2006-01-02", req.TransactionDate); err != nil {
-		return c.JSON(http.StatusBadRequest, map[string]string{"error": "date must be YYYY-MM-DD"})
-	}
-
-	// 1. Run the NLP Engine
-	categoryID, score := nlp.FindBestCategory(req.Description, userID)
-
-	var dbCatID *string
-	if categoryID != "" {
-		dbCatID = &categoryID
-	}
-
-	// 2. Insert into DB
-	var id string
-	query := `INSERT INTO transactions (user_id, category_id, amount, description, transaction_date) 
-              VALUES ($1, $2, $3, $4, $5) RETURNING id`
-
-	// Notice we pass dbCatID here instead of categoryID
-	err := db.DB.QueryRow(query, userID, dbCatID, req.Amount, req.Description, req.TransactionDate).Scan(&id)
-	if err != nil {
-		return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
-	}
-
-	return c.JSON(http.StatusCreated, map[string]interface{}{
-		"id":          id,
-		"category_id": categoryID,
-		"nlp_score":   score,
-		"status":      "categorized",
-	})
-}
-
 // Response struct formatted perfectly for your Next.js frontend
 type TransactionResponse struct {
 	ID           string  `json:"id" db:"id"`
-	Amount       float64 `json:"amount" db:"amount"`
+	Kind         string  `json:"kind" db:"kind"`
+	Amount       float64 `json:"amount" db:"amount"` // negative on an expense means money back
 	Description  string  `json:"description" db:"description"`
 	Date         string  `json:"date" db:"transaction_date"`
 	CategoryName string  `json:"category_name" db:"category_name"`
+	Bucket       string  `json:"bucket" db:"bucket"`
+	Account      string  `json:"account" db:"account"`
+	ToAccount    string  `json:"to_account" db:"to_account"`
+	Note         string  `json:"note" db:"note"`
+	Linked       bool    `json:"linked" db:"linked"`
+	// DayTotal is income minus spending for the whole day, however the list is paged.
+	DayTotal float64 `json:"day_total" db:"day_total"`
 }
+
+const transactionColumns = `t.id, t.kind, t.amount, t.description, TO_CHAR(t.transaction_date, 'YYYY-MM-DD') AS transaction_date,
+	COALESCE(c.name, '') AS category_name, t.bucket, t.account, t.to_account, t.note, t.linked`
 
 // TransactionSummary describes the whole filtered list, not just the page shown.
 type TransactionSummary struct {
-	TotalAmount float64  `json:"total_amount"`
-	TopCategory string   `json:"top_category"`
-	Categories  []string `json:"categories"` // every category that has transactions, for the filter menu
-}
-
-// GetTransactionsHandler lists transactions newest first, one page at a time.
-// Query: page, limit (max 20), search (description or category), category (exact name).
-func GetTransactionsHandler(c echo.Context) error {
-	userID, _ := c.Get("user_id").(string)
-	if userID == "" {
-		return c.JSON(http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
-	}
-	page, limit, offset := pageArgs(c, defaultPageSize)
-
-	const base = `
-		FROM transactions t
-		LEFT JOIN categories c ON t.category_id = c.id
-		WHERE t.user_id = $1 AND t.is_deleted = false
-		  AND ($2 = '' OR t.description ILIKE $3 OR COALESCE(c.name, 'Uncategorized') ILIKE $3)
-		  AND ($4 = '' OR COALESCE(c.name, 'Uncategorized') = $4)`
-	term := searchTerm(c)
-	category := strings.TrimSpace(c.QueryParam("category"))
-	args := []interface{}{userID, term, likePattern(term), category}
-
-	var total int
-	var totalAmount float64
-	if err := db.DB.QueryRow(`SELECT COUNT(*), COALESCE(SUM(t.amount), 0) `+base, args...).Scan(&total, &totalAmount); err != nil {
-		return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
-	}
-
-	items := []TransactionResponse{}
-	if err := db.DB.Select(&items, `
-		SELECT t.id, t.amount, t.description, TO_CHAR(t.transaction_date, 'YYYY-MM-DD') AS transaction_date,
-		       COALESCE(c.name, 'Uncategorized') AS category_name `+base+`
-		ORDER BY t.transaction_date DESC, t.created_at DESC, t.id
-		LIMIT $5 OFFSET $6`, append(args, limit, offset)...); err != nil {
-		return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
-	}
-
-	summary := TransactionSummary{TotalAmount: totalAmount, TopCategory: "None", Categories: []string{}}
-	if err := db.DB.Select(&summary.Categories, `
-		SELECT DISTINCT COALESCE(c.name, 'Uncategorized') AS name
-		FROM transactions t LEFT JOIN categories c ON t.category_id = c.id
-		WHERE t.user_id = $1 AND t.is_deleted = false ORDER BY name`, userID); err != nil {
-		return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
-	}
-	var top []string
-	if err := db.DB.Select(&top, `
-		SELECT COALESCE(c.name, 'Uncategorized') AS name `+base+`
-		GROUP BY COALESCE(c.name, 'Uncategorized') ORDER BY SUM(t.amount) DESC, name LIMIT 1`, args...); err == nil && len(top) > 0 {
-		summary.TopCategory = top[0]
-	}
-	return c.JSON(http.StatusOK, makePage(items, total, page, limit, summary))
+	Spent      float64  `json:"spent"`
+	Income     float64  `json:"income"`
+	Categories []string `json:"categories"` // every category that has transactions, for the filter menu
 }
 
 type CategoryTotal struct {
@@ -148,39 +51,20 @@ func GetTransactionTotalsHandler(c echo.Context) error {
 	if err := db.DB.Select(&list, `
 		SELECT COALESCE(c.name, 'Uncategorized') AS category, SUM(t.amount) AS total
 		FROM transactions t LEFT JOIN categories c ON t.category_id = c.id
-		WHERE t.user_id = $1 AND t.is_deleted = false
+		WHERE t.user_id = $1 AND t.is_deleted = false AND t.kind = 'expense'
 		GROUP BY COALESCE(c.name, 'Uncategorized') ORDER BY total DESC LIMIT $2`, userID, maxPageSize); err != nil {
 		return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
 	}
 	return c.JSON(http.StatusOK, list)
 }
 
-// DeleteTransactionHandler softly deletes a transaction
-func DeleteTransactionHandler(c echo.Context) error {
-	// The transaction ID comes from the URL (e.g., /transactions/123)
-	transactionID := c.Param("id")
-	// The user ID comes securely from the JWT
-	userID, _ := c.Get("user_id").(string)
-
-	query := `UPDATE transactions SET is_deleted = true WHERE id = $1 AND user_id = $2`
-	result, err := db.DB.Exec(query, transactionID, userID)
-	if err != nil {
-		return c.JSON(http.StatusInternalServerError, map[string]string{"error": "Failed to delete transaction"})
-	}
-
-	// Check if the transaction actually existed
-	rowsAffected, _ := result.RowsAffected()
-	if rowsAffected == 0 {
-		return c.JSON(http.StatusNotFound, map[string]string{"error": "Transaction not found"})
-	}
-
-	return c.JSON(http.StatusOK, map[string]string{"message": "Transaction deleted successfully"})
-}
-
 type CategoryDTO struct {
 	ID               string  `json:"id" db:"id"`
 	Name             string  `json:"name" db:"name"`
 	IsDefault        bool    `json:"is_default" db:"is_default"`
+	Icon             string  `json:"icon" db:"icon"`
+	Color            string  `json:"color" db:"color"`
+	Bucket           string  `json:"bucket" db:"bucket"`
 	TransactionCount int     `json:"transaction_count" db:"transaction_count"`
 	TotalAmount      float64 `json:"total_amount" db:"total_amount"`
 }
@@ -224,7 +108,7 @@ func GetCategoriesHandler(c echo.Context) error {
 
 	items := []CategoryDTO{}
 	if err := db.DB.Select(&items, `
-		SELECT c.id, c.name, COALESCE(c.is_default, false) AS is_default,
+		SELECT c.id, c.name, COALESCE(c.is_default, false) AS is_default, c.icon, c.color, c.bucket,
 		       COUNT(t.id) AS transaction_count,
 		       COALESCE(SUM(t.amount), 0) AS total_amount
 		FROM categories c
@@ -233,8 +117,8 @@ func GetCategoriesHandler(c echo.Context) error {
 		 AND t.user_id = $1
 		 AND COALESCE(t.is_deleted, false) = false
 		WHERE c.user_id = $1 AND ($2 = '' OR c.name ILIKE $3)
-		GROUP BY c.id, c.name, c.is_default
-		ORDER BY COALESCE(c.is_default, false) DESC, c.name ASC
+		GROUP BY c.id
+		ORDER BY COUNT(t.id) DESC, c.name ASC
 		LIMIT $4 OFFSET $5`, userID, term, pattern, limit, offset); err != nil {
 		return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
 	}
@@ -250,7 +134,10 @@ func CreateCategoryHandler(c echo.Context) error {
 	}
 
 	var req struct {
-		Name string `json:"name"`
+		Name   string `json:"name"`
+		Icon   string `json:"icon"`
+		Color  string `json:"color"`
+		Bucket string `json:"bucket"`
 	}
 	if err := c.Bind(&req); err != nil {
 		return c.JSON(http.StatusBadRequest, map[string]string{"error": "invalid request"})
@@ -260,6 +147,11 @@ func CreateCategoryHandler(c echo.Context) error {
 		return c.JSON(http.StatusBadRequest, map[string]string{"error": "category name is required"})
 	}
 
+	icon, color, bucket, msg := readLook(req.Icon, req.Color, req.Bucket)
+	if msg != "" {
+		return bad(c, msg)
+	}
+
 	var exists bool
 	if err := db.DB.Get(&exists, `SELECT EXISTS(SELECT 1 FROM categories WHERE user_id = $1 AND LOWER(name) = LOWER($2))`, userID, name); err == nil && exists {
 		return c.JSON(http.StatusConflict, map[string]string{"error": "category already exists"})
@@ -267,9 +159,9 @@ func CreateCategoryHandler(c echo.Context) error {
 
 	var cat CategoryDTO
 	err := db.DB.QueryRow(`
-		INSERT INTO categories (name, user_id, is_default)
-		VALUES ($1, $2, false)
-		RETURNING id, name, is_default`, name, userID).Scan(&cat.ID, &cat.Name, &cat.IsDefault)
+		INSERT INTO categories (name, user_id, is_default, icon, color, bucket)
+		VALUES ($1, $2, false, $3, $4, $5)
+		RETURNING id, name, is_default, icon, color, bucket`, name, userID, icon, color, bucket).Scan(&cat.ID, &cat.Name, &cat.IsDefault, &cat.Icon, &cat.Color, &cat.Bucket)
 	if err != nil {
 		return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
 	}
@@ -292,4 +184,96 @@ func DeleteCategoryHandler(c echo.Context) error {
 		return c.JSON(http.StatusNotFound, map[string]string{"error": "category not found"})
 	}
 	return c.JSON(http.StatusOK, map[string]string{"status": "deleted"})
+}
+
+// GetTransactionsHandler lists entries, newest first. Filters: search, category, account, kind, and
+// from/to dates (both included).
+func GetTransactionsHandler(c echo.Context) error {
+	userID, ok := uid(c)
+	if !ok {
+		return nil
+	}
+	page, limit, offset := pageArgs(c, defaultPageSize)
+	from, to := c.QueryParam("from"), c.QueryParam("to")
+	if (from != "" && !validDate(from)) || (to != "" && !validDate(to)) {
+		return bad(c, "from and to must be YYYY-MM-DD")
+	}
+	const base = `
+		FROM transactions t
+		LEFT JOIN categories c ON t.category_id = c.id
+		WHERE t.user_id = $1 AND t.is_deleted = false
+		  AND ($2 = '' OR t.description ILIKE $3 OR t.note ILIKE $3 OR COALESCE(c.name, '') ILIKE $3)
+		  AND ($4 = '' OR COALESCE(c.name, '') = $4)
+		  AND ($5 = '' OR t.account = $5 OR t.to_account = $5)
+		  AND ($6 = '' OR t.kind = $6)
+		  AND ($7 = '' OR t.transaction_date >= NULLIF($7, '')::date)
+		  AND ($8 = '' OR t.transaction_date <= NULLIF($8, '')::date)`
+	term := searchTerm(c)
+	args := []interface{}{userID, term, likePattern(term), strings.TrimSpace(c.QueryParam("category")),
+		strings.TrimSpace(c.QueryParam("account")), strings.TrimSpace(c.QueryParam("kind")), from, to}
+
+	var total int
+	summary := TransactionSummary{Categories: []string{}}
+	if err := db.DB.QueryRow(`SELECT COUNT(*), COALESCE(SUM(t.amount) FILTER (WHERE t.kind = 'expense'), 0),
+		COALESCE(SUM(t.amount) FILTER (WHERE t.kind = 'income'), 0) `+base, args...).Scan(&total, &summary.Spent, &summary.Income); err != nil {
+		return fail(c, err)
+	}
+	items := []TransactionResponse{}
+	if err := db.DB.Select(&items, `SELECT `+transactionColumns+`,
+		SUM(CASE t.kind WHEN 'income' THEN t.amount WHEN 'expense' THEN -t.amount ELSE 0 END) OVER (PARTITION BY t.transaction_date) AS day_total `+base+`
+		ORDER BY t.transaction_date DESC, t.created_at DESC, t.id
+		LIMIT $9 OFFSET $10`, append(args, limit, offset)...); err != nil {
+		return fail(c, err)
+	}
+	if err := db.DB.Select(&summary.Categories, `SELECT DISTINCT c.name FROM transactions t JOIN categories c ON t.category_id = c.id
+		WHERE t.user_id = $1 AND t.is_deleted = false ORDER BY c.name`, userID); err != nil {
+		return fail(c, err)
+	}
+	return c.JSON(http.StatusOK, makePage(items, total, page, limit, summary))
+}
+
+var colorPattern = regexp.MustCompile(`^#[0-9a-fA-F]{6}$`)
+
+// readLook validates the optional icon, color and bucket of a category.
+func readLook(icon, color, bucket string) (string, string, string, string) {
+	icon, color = strings.TrimSpace(icon), strings.TrimSpace(color)
+	if len([]rune(icon)) > 8 {
+		return "", "", "", "The icon must be one emoji."
+	}
+	if color != "" && !colorPattern.MatchString(color) {
+		return "", "", "", "The color must look like #1a2b3c."
+	}
+	if bucket != "" && !validBucket(bucket) {
+		return "", "", "", "Choose needs, wants or savings."
+	}
+	return icon, strings.ToLower(color), bucket, ""
+}
+
+// UpdateCategoryHandler changes how a category looks and where its entries normally go. Past entries
+// keep the bucket they were saved with.
+func UpdateCategoryHandler(c echo.Context) error {
+	userID, ok := uid(c)
+	if !ok {
+		return nil
+	}
+	var req struct {
+		Icon   string `json:"icon"`
+		Color  string `json:"color"`
+		Bucket string `json:"bucket"`
+	}
+	if err := c.Bind(&req); err != nil {
+		return bad(c, "invalid request")
+	}
+	icon, color, bucket, msg := readLook(req.Icon, req.Color, req.Bucket)
+	if msg != "" {
+		return bad(c, msg)
+	}
+	res, err := db.DB.Exec(`UPDATE categories SET icon = $3, color = $4, bucket = $5 WHERE id::text = $1 AND user_id = $2`, c.Param("id"), userID, icon, color, bucket)
+	if err != nil {
+		return fail(c, err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return c.JSON(http.StatusNotFound, map[string]string{"error": "category not found"})
+	}
+	return c.JSON(http.StatusOK, map[string]string{"status": "updated"})
 }

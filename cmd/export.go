@@ -39,11 +39,12 @@ type exportMonth struct {
 }
 
 type exportSaving struct {
-	Name      string  `json:"name" db:"name"`
-	Type      string  `json:"type" db:"type"`
-	Target    float64 `json:"target_amount" db:"target_amount"`
-	Collected float64 `json:"collected_total" db:"collected_total"`
-	Remarks   string  `json:"remarks" db:"remarks"`
+	Name       string  `json:"name" db:"name"`
+	Type       string  `json:"type" db:"type"`
+	Target     float64 `json:"target_amount" db:"target_amount"`
+	Collected  float64 `json:"collected_total" db:"collected_total"`
+	Remarks    string  `json:"remarks" db:"remarks"`
+	TargetDate string  `json:"target_date,omitempty" db:"target_date"`
 }
 
 type exportAllowance struct {
@@ -52,80 +53,88 @@ type exportAllowance struct {
 	Rollover bool    `json:"rollover" db:"rollover"`
 }
 
+type exportPlanned struct {
+	Name       string  `json:"name" db:"name"`
+	Category   string  `json:"category" db:"category"`
+	Bucket     string  `json:"bucket" db:"bucket"`
+	Amount     float64 `json:"amount" db:"amount"`
+	MonthStart string  `json:"month_start" db:"month_start"`
+	PaidBy     string  `json:"paid_by,omitempty" db:"paid_by"` // id of the entry in this backup
+}
+
 // backupDoc is the JSON backup format; RestoreBackupHandler reads the same shape.
 type backupDoc struct {
 	ExportedAt   string                `json:"exported_at"`
 	Months       []exportMonth         `json:"months"`
 	Transactions []TransactionResponse `json:"transactions"`
+	Categories   []CategoryLook        `json:"categories"`
 	Savings      []exportSaving        `json:"savings"`
 	Recurring    []RecurringItem       `json:"recurring"`
 	Allowances   []exportAllowance     `json:"allowances"`
 	Tags         []TagEntry            `json:"tags"`
 	Debts        []Debt                `json:"debts"`
+	Planned      []exportPlanned       `json:"planned"`
 }
 
-// ExportHandler streams everything the user owns as one JSON backup or a flat CSV ledger.
-func ExportHandler(c echo.Context) error {
-	userID, _ := c.Get("user_id").(string)
-	if userID == "" {
-		return c.JSON(http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
-	}
-	format := c.QueryParam("format")
-	if format == "" {
-		format = "json"
-	}
-	if format != "json" && format != "csv" {
-		return c.JSON(http.StatusBadRequest, map[string]string{"error": "format must be json or csv"})
-	}
-
+// collectBackup gathers everything a user owns into the backup document.
+func collectBackup(userID string) (backupDoc, error) {
 	var months []exportMonth
 	if err := db.DB.Select(&months, `
 		SELECT id, name, TO_CHAR(start_date, 'YYYY-MM-DD') AS start_date, TO_CHAR(end_date, 'YYYY-MM-DD') AS end_date,
 		       starting_balance, total_net_income, budget, goal_fundamentals_pct, goal_fun_pct, goal_future_pct
 		FROM budget_months WHERE user_id = $1 ORDER BY budget_months.start_date`, userID); err != nil {
-		return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return backupDoc{}, err
 	}
 	for i := range months {
 		m := &months[i]
 		if err := db.DB.Select(&m.Incomes, `SELECT source, amount FROM month_incomes WHERE month_id = $1 ORDER BY source`, m.ID); err != nil {
-			return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return backupDoc{}, err
 		}
 		if err := db.DB.Select(&m.Expenses, `SELECT category, bucket, amount FROM month_expenses WHERE month_id = $1 ORDER BY bucket, category`, m.ID); err != nil {
-			return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return backupDoc{}, err
 		}
 		if err := db.DB.Select(&m.Accounts, `SELECT account, amount, currency FROM month_accounts WHERE month_id = $1 ORDER BY account`, m.ID); err != nil {
-			return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return backupDoc{}, err
 		}
 	}
 
 	var txns []TransactionResponse
 	if err := db.DB.Select(&txns, `
-		SELECT t.id, t.amount, t.description, TO_CHAR(t.transaction_date, 'YYYY-MM-DD') AS transaction_date,
-		       COALESCE(c.name, 'Uncategorized') AS category_name
+		SELECT `+transactionColumns+`
 		FROM transactions t LEFT JOIN categories c ON t.category_id = c.id
 		WHERE t.user_id = $1 AND t.is_deleted = false ORDER BY t.transaction_date`, userID); err != nil {
-		return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return backupDoc{}, err
 	}
 	var savings []exportSaving
-	if err := db.DB.Select(&savings, `SELECT name, type, target_amount, collected_total, remarks FROM savings_plans WHERE user_id = $1 ORDER BY name`, userID); err != nil {
-		return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
+	if err := db.DB.Select(&savings, `SELECT name, type, target_amount, collected_total, remarks, COALESCE(TO_CHAR(target_date, 'YYYY-MM-DD'), '') AS target_date FROM savings_plans WHERE user_id = $1 ORDER BY name`, userID); err != nil {
+		return backupDoc{}, err
 	}
 	var recurring []RecurringItem
 	if err := db.DB.Select(&recurring, `SELECT `+recurringColumns+` FROM recurring_items WHERE user_id = $1 ORDER BY kind, name`, userID); err != nil {
-		return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return backupDoc{}, err
 	}
 	var allowances []exportAllowance
 	if err := db.DB.Select(&allowances, `SELECT category, amount, rollover FROM category_allowances WHERE user_id = $1 ORDER BY category`, userID); err != nil {
-		return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return backupDoc{}, err
 	}
 
 	var tags []TagEntry
 	if err := db.DB.Select(&tags, `SELECT id, tag, amount, category, note, TO_CHAR(spent_on, 'YYYY-MM-DD') AS spent_on FROM spend_tags WHERE user_id = $1 ORDER BY spent_on`, userID); err != nil {
-		return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return backupDoc{}, err
 	}
 	var debts []Debt
 	if err := db.DB.Select(&debts, `SELECT id, name, balance, apr, min_payment FROM debts WHERE user_id = $1 ORDER BY name`, userID); err != nil {
-		return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return backupDoc{}, err
+	}
+
+	planned := []exportPlanned{}
+	if err := db.DB.Select(&planned, `SELECT p.name, p.category, p.bucket, p.amount, TO_CHAR(p.month_start, 'YYYY-MM-DD') AS month_start, COALESCE(t.id::text, '') AS paid_by
+		FROM planned_costs p LEFT JOIN transactions t ON t.id = p.entry_id AND t.is_deleted = false WHERE p.user_id = $1 ORDER BY p.month_start, p.created_at`, userID); err != nil {
+		return backupDoc{}, err
+	}
+	looks, err := categoryLooks(userID)
+	if err != nil {
+		return backupDoc{}, err
 	}
 
 	// Empty lists export as [] rather than null.
@@ -151,16 +160,39 @@ func ExportHandler(c echo.Context) error {
 		debts = []Debt{}
 	}
 
+	return backupDoc{
+		ExportedAt: time.Now().UTC().Format(time.RFC3339),
+		Months:     months, Transactions: txns, Categories: looks, Savings: savings,
+		Recurring: recurring, Allowances: allowances, Tags: tags, Debts: debts, Planned: planned,
+	}, nil
+}
+
+// ExportHandler streams everything the user owns as one JSON backup or a flat CSV ledger.
+func ExportHandler(c echo.Context) error {
+	userID, _ := c.Get("user_id").(string)
+	if userID == "" {
+		return c.JSON(http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+	}
+	format := c.QueryParam("format")
+	if format == "" {
+		format = "json"
+	}
+	if format != "json" && format != "csv" {
+		return c.JSON(http.StatusBadRequest, map[string]string{"error": "format must be json or csv"})
+	}
+
+	doc, err := collectBackup(userID)
+	if err != nil {
+		return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
+	}
+	months, txns, tags := doc.Months, doc.Transactions, doc.Tags
+
 	stamp := time.Now().Format("2006-01-02")
 	c.Response().Header().Set("Cache-Control", "no-store")
 
 	if format == "json" {
 		c.Response().Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="budget-backup-%s.json"`, stamp))
-		return c.JSON(http.StatusOK, backupDoc{
-			ExportedAt: time.Now().UTC().Format(time.RFC3339),
-			Months:     months, Transactions: txns, Savings: savings,
-			Recurring: recurring, Allowances: allowances, Tags: tags, Debts: debts,
-		})
+		return c.JSON(http.StatusOK, doc)
 	}
 
 	c.Response().Header().Set(echo.HeaderContentType, "text/csv; charset=utf-8")
@@ -184,7 +216,7 @@ func ExportHandler(c echo.Context) error {
 		_ = w.Write([]string{"tag", "", t.Date, t.Tag + " " + t.Note, t.Category, f(t.Amount)})
 	}
 	for _, t := range txns {
-		_ = w.Write([]string{"transaction", "", t.Date, t.Description, t.CategoryName, f(t.Amount)})
+		_ = w.Write([]string{t.Kind + " entry", "", t.Date, t.Description, t.CategoryName, f(t.Amount)})
 	}
 	w.Flush()
 	return w.Error()
