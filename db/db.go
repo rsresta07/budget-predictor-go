@@ -3,8 +3,11 @@ package db
 import (
 	"log"
 
+	"budget-predictor/migration"
+
 	"github.com/jmoiron/sqlx"
 	_ "github.com/lib/pq"
+	"github.com/pressly/goose/v3"
 )
 
 var DB *sqlx.DB
@@ -19,6 +22,16 @@ func InitDB(dataSourceName string) {
 	// Verify connection
 	if err = DB.Ping(); err != nil {
 		log.Fatalln("Database is unreachable:", err)
+	}
+
+	// Every migration is safe to re-run, so a fresh cloud database and an older local one both end up
+	// on the current schema without a manual step.
+	goose.SetBaseFS(migration.FS)
+	if err = goose.SetDialect("postgres"); err != nil {
+		log.Fatalln("Migrations:", err)
+	}
+	if err = goose.Up(DB.DB, "."); err != nil {
+		log.Fatalln("Could not update the database schema:", err)
 	}
 
 	// Keep older databases that never ran migration 00005 working.
@@ -96,6 +109,30 @@ func InitDB(dataSourceName string) {
 			created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
 		)`,
 		`CREATE INDEX IF NOT EXISTS savings_ledger_user_month_idx ON savings_ledger (user_id, month_start)`,
+		`ALTER TABLE savings_plans ADD COLUMN IF NOT EXISTS target_date DATE`,
+		`CREATE TABLE IF NOT EXISTS user_settings (
+			user_id UUID PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+			backup_enabled BOOLEAN NOT NULL DEFAULT TRUE,
+			last_backup_at TIMESTAMP WITH TIME ZONE
+		)`,
+		`CREATE TABLE IF NOT EXISTS household_members (
+			owner_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+			member_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+			created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+			PRIMARY KEY (owner_id, member_id),
+			CHECK (owner_id <> member_id)
+		)`,
+		`CREATE TABLE IF NOT EXISTS entry_log (
+			id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+			owner_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+			actor_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+			month_id UUID NOT NULL REFERENCES budget_months(id) ON DELETE CASCADE,
+			category TEXT NOT NULL,
+			bucket TEXT NOT NULL,
+			delta NUMERIC(14,2) NOT NULL,
+			created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
+		)`,
+		`CREATE INDEX IF NOT EXISTS entry_log_owner_month_idx ON entry_log (owner_id, month_id)`,
 		`CREATE INDEX IF NOT EXISTS spend_tags_user_tag_idx ON spend_tags (user_id, tag)`,
 	} {
 		if _, err = DB.Exec(stmt); err != nil {
