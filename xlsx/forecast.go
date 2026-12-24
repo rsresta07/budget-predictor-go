@@ -104,7 +104,10 @@ var forecasters = []forecaster{
 	{"occasional", intermittent},
 }
 
-const minTrain = 3 // months of history needed before a backtest step counts
+const (
+	minTrain      = 3  // months of history needed before a backtest step counts
+	backtestSteps = 10 // how many of the latest months the total is replayed for
+)
 
 // walkForwardErrors forecasts each month from only the months before it.
 func walkForwardErrors(vals []float64, f forecaster) []float64 {
@@ -185,21 +188,32 @@ func forecastRange(vals []float64, f forecaster, pred float64) (low, high float6
 	return low, high, conf
 }
 
-// backtestTotal replays the whole forecast month by month and compares the summed forecast with
-// what was actually spent. Returns accuracy (100 - mean error %, nil with under 2 steps) and the
-// typical miss in rupees.
-func backtestTotal(series map[catKey][]float64, chosen map[catKey]forecaster, n int) (*float64, float64) {
-	if n-minTrain < 2 {
-		return nil, 0
+// totalForecast predicts a whole month's spending: the average of the last six months with festival
+// months at their ordinary level, plus what the coming month's festival days usually add. Adding up
+// per-category forecasts instead comes out too low, because each irregular purchase looks unlikely on its
+// own although some of them happen every month. Weighted, trend and median blends were replayed against
+// this on real histories and none was reliably closer.
+func totalForecast(totals, festive []float64, share float64) (level, extra float64) {
+	level = mean(tail(withoutFestivals(totals, festive), usualWindow))
+	return level, festivalExtra(totals, festive, share, level)
+}
+
+// backtestTotal replays the forecast month by month and compares it with what was actually spent. Each
+// step sees only the months before it; the latest backtestSteps count. Returns accuracy (100 - mean error
+// %, nil with under 2 steps), the typical miss in rupees and the replayed totals by month index.
+func backtestTotal(totals, festive []float64) (*float64, float64, map[int]float64) {
+	replay := map[int]float64{}
+	n := len(totals)
+	first := max(minTrain, n-backtestSteps)
+	if n-first < 2 {
+		return nil, 0, replay
 	}
 	var pctSum, sqSum float64
 	steps := 0
-	for t := minTrain; t < n; t++ {
-		var pred, actual float64
-		for k, vals := range series {
-			pred += chosen[k].run(vals[:t])
-			actual += vals[t]
-		}
+	for t := first; t < n; t++ {
+		level, extra := totalForecast(totals[:t], festive[:t], festive[t])
+		pred, actual := level+extra, totals[t]
+		replay[t] = pred
 		if actual > 0 {
 			pctSum += math.Abs(pred-actual) / actual
 			steps++
@@ -207,10 +221,10 @@ func backtestTotal(series map[catKey][]float64, chosen map[catKey]forecaster, n 
 		sqSum += (pred - actual) * (pred - actual)
 	}
 	if steps == 0 {
-		return nil, 0
+		return nil, 0, replay
 	}
 	acc := math.Max(0, math.Min(100, round2(100*(1-pctSum/float64(steps)))))
-	return &acc, math.Sqrt(sqSum / float64(n-minTrain))
+	return &acc, math.Sqrt(sqSum / float64(n-first)), replay
 }
 
 // totalRange widens the total from the typical total miss when that is known; summing the

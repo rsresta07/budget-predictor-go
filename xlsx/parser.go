@@ -33,6 +33,12 @@ type MonthlySheet struct {
 	Remaining       float64           `json:"remaining"`
 	Expenses        []CategoryExpense `json:"expenses"`
 	Accounts        []AccountBalance  `json:"accounts"`
+	// Incomes is income by source; empty when only the total is known.
+	Incomes map[string]float64 `json:"-"`
+	// Festive is the share of the year's Dashain and Tihar days in this month.
+	Festive float64 `json:"-"`
+	// OneOffs are planned one-time costs that were paid in this month; they are part of Expenses.
+	OneOffs []CategoryExpense `json:"-"`
 }
 
 type SavingsPlanItem struct {

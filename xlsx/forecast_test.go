@@ -107,3 +107,20 @@ func TestSavingsBucketIsNotSpending(t *testing.T) {
 		t.Fatalf("average expense %v", p.AverageMonthlyExpense)
 	}
 }
+
+func TestIncomeIsForecastWithRange(t *testing.T) {
+	w := &WorkbookData{}
+	for _, inc := range []float64{30000, 25000, 28000, 26000, 27000, 25000} { // newest first
+		w.Months = append(w.Months, sheet("Kartik 2083", map[string]float64{"Rent": 10000}, inc))
+	}
+	p := PredictNextMonth(w)
+	if p.PredictedIncome < 24000 || p.PredictedIncome > 30000 {
+		t.Fatalf("predicted income %v", p.PredictedIncome)
+	}
+	if p.LowIncome > p.PredictedIncome || p.HighIncome < p.PredictedIncome || p.IncomeMethod == "" || p.IncomeConfidence == "" {
+		t.Fatalf("bad income range: %+v", p)
+	}
+	if want := round2(p.PredictedIncome - 10000); p.ProjectedSavings != want {
+		t.Fatalf("projected savings %v want %v", p.ProjectedSavings, want)
+	}
+}
