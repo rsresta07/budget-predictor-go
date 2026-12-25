@@ -4,6 +4,7 @@ import (
 	"budget-predictor/cmd"
 	"budget-predictor/db"
 	"budget-predictor/nlp"
+	"context"
 	"log"
 	"net/http"
 	"os"
@@ -120,6 +121,8 @@ func main() {
 	settingsGroup.POST("/backup/run", cmd.RunBackupNowHandler)
 	settingsGroup.GET("/backup/files/:name", cmd.DownloadBackupHandler)
 
+	cmd.RegisterNotifications(e.Group("/notifications", cmd.JWTMiddleware))
+
 	householdGroup := e.Group("/household")
 	householdGroup.Use(cmd.JWTMiddleware)
 	householdGroup.GET("", cmd.GetHouseholdHandler)
@@ -175,6 +178,7 @@ func main() {
 
 	// Start Server (This must be the LAST line)
 	cmd.StartBackupScheduler()
+	cmd.StartNotifications(context.Background())
 
 	port := os.Getenv("PORT")
 	if port == "" {

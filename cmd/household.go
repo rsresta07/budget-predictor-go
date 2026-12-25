@@ -13,9 +13,9 @@ import (
 )
 
 // personalPath lists routes that always act on the signed-in person, even inside a shared budget:
-// restoring a backup, backup settings and managing the household itself.
+// restoring a backup, backup settings, notifications and managing the household itself.
 func personalPath(path string) bool {
-	for _, p := range []string{"/settings", "/import", "/household", "/me"} {
+	for _, p := range []string{"/settings", "/import", "/household", "/me", "/notifications"} {
 		if path == p || strings.HasPrefix(path, p+"/") {
 			return true
 		}

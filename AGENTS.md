@@ -12,7 +12,7 @@ Authoritative rules for the Go REST API.
 | HTTP Framework | Echo v4 (`github.com/labstack/echo/v4`) |
 | Database | PostgreSQL via `sqlx` (`github.com/jmoiron/sqlx`) + `lib/pq` |
 | Auth | Google sign-in only (`cmd/google_auth.go`, ID token checked against Google's keys); session is a JWT (`github.com/golang-jwt/jwt/v5`) in an HttpOnly `token` cookie |
-| Packages | `cmd/` handlers, `bs/` Nepali (Bikram Sambat) calendar, `cashew/` Cashew file reader, `db/` connection & seeding, `migration/` embedded goose files, `nlp/` categorization, `xlsx/` parser, predictor & outlook |
+| Packages | `cmd/` handlers, `bs/` Nepali (Bikram Sambat) calendar, `cashew/` Cashew file reader, `db/` connection & seeding, `migration/` embedded goose files, `nlp/` categorization, `notify/` push notifications, `xlsx/` parser, predictor & outlook |
 | Config | `.env` loaded by `loadEnvFile()` in `env.go`; template at `.env.example` |
 
 ---
@@ -22,7 +22,7 @@ Authoritative rules for the Go REST API.
 - **B-1** Every route except `/health`, `/auth/*` and `/logout` MUST be protected by `cmd.JWTMiddleware` and scoped to `user_id` from the JWT context. Never trust `user_id` from the request body or query string.
 - **B-2** `xlsx/` package must remain dependency-free (stdlib only: `archive/zip`, `encoding/xml`). Do not add third-party xlsx libraries.
 - **B-3** Test `xlsx/` changes against `../Budget Tracking.xlsx`: `go test -v ./xlsx/...`.
-- **B-4** Never hardcode secrets. Config comes from the environment (`.env` locally, the host's settings in production) and every name is listed in `.env.example`: `PORT`, `TZ`, `RATE_LIMIT_PER_REQUEST`, `DB_HOST`, `DB_PORT`, `DB_USER`, `DB_PASSWORD`, `DB_NAME`, `JWT_SECRET`, `GOOGLE_CLIENT_ID`. Optional and left out of the template: `DB_SSLMODE` (TLS is required unless the host is this machine), `ALLOWED_ORIGINS`, `BACKUP_DIR`. The Google client secret is not used; never ask for or store it.
+- **B-4** Never hardcode secrets. Config comes from the environment (`.env` locally, the host's settings in production) and every name is listed in `.env.example`: `PORT`, `TZ`, `RATE_LIMIT_PER_REQUEST`, `DB_HOST`, `DB_PORT`, `DB_USER`, `DB_PASSWORD`, `DB_NAME`, `JWT_SECRET`, `GOOGLE_CLIENT_ID`, and for notifications `FIREBASE_SERVICE_ACCOUNT` (secret), `FIREBASE_WEB_API_KEY`, `FIREBASE_WEB_APP_ID`, `FIREBASE_WEB_VAPID_KEY`. Optional and left out of the template: `DB_SSLMODE` (TLS is required unless the host is this machine), `ALLOWED_ORIGINS`, `BACKUP_DIR`. The Google client secret is not used; never ask for or store it.
 - **B-5** Fatal startup if `DB_HOST`, `DB_USER`, `DB_NAME` or `JWT_SECRET` is missing. No silent fallback to hardcoded values.
 - **B-6** Budget months are real Nepali (BS) calendar months (29–32 days), derived only from the `bs` package. A month's `name` is always the canonical label `<Month> <BS year>` (e.g. `Mangsir 2083`) and its dates are `bs.Month.Range()`. `EnsureCurrentMonths` (`cmd/month_sync.go`) auto-creates every month up to the current one and carries over the previous month's closing balance, budget, bucket split and account balances. Never reintroduce an English start-day setting, and never accept a free-text month name or dates from the client. `users.budget_start_day` is legacy and unused.
 - **B-7** Verify every change with `go vet ./... && go test ./... && go build ./...` from `budget-predictor-api/`.
@@ -39,6 +39,8 @@ Authoritative rules for the Go REST API.
 - **B-18** Migrations in `migration/` are embedded and applied at startup. Only add new numbered files, never edit an applied one, and keep them additive.
 - **B-19** Time of year: `seasonalFactor` needs the same month in both of the last two years, on today's scale and standing out the same way. Dashain and Tihar move between Ashwin and Kartik, so they come from `bs.Month.Festival()` and never from "same month last year". When the official calendar for a year is out, correct `festivalDays`; the test checks the dates against the moon.
 - **B-20** Planned one-time costs (`cmd/planned.go`, table `planned_costs`): counted in full in their month until paid, kept back from `safe_to_spend`, and left out of what is usual once paid. A plan is open while its `entry_id` entry is missing or deleted, so deleting the entry brings it back. After its month it is `overdue` and not counted. Savings cannot be planned here; use goals.
+- **B-21** Notifications: `notify/` holds devices, queue and sending; `cmd/notify_rules.go` decides what to send. Without all four `FIREBASE_*` values the service is off: nothing is queued and the routes answer 503. A rule only reads, and every candidate has a `Key` that stays the same between runs and names the thing and its date, so it goes out once. Never put amounts in a notification: it shows on lock screens and passes through Google. Never log a device token or the service account. A new kind goes in `notifyCategories` and in the web app's `KINDS` and `ICONS`.
+- **B-22** Queue tests need a throwaway database: `TEST_DATABASE_URL=... go test ./notify`. They drop the notification tables, so never point them at real data.
 
 ---
 
@@ -61,5 +63,8 @@ Authoritative rules for the Go REST API.
 | `household_members` | `owner_id` shares their budget with `member_id` (existing accounts only) |
 | `entry_log` | Who changed which category/bucket in a month and by how much (`actor_id`, `delta`) |
 | `user_settings` | Per-user switches: `backup_enabled`, `last_backup_at` |
+| `push_tokens` | One device per row that turned notifications on; belongs to whoever signed in there last |
+| `notifications` / `notification_deliveries` | The list under the bell and the sending queue (`dedupe_key`, `status`) / what happened per device |
+| `notification_prefs` | Kinds of notification a person switched off |
 | `planned_costs` | One-time costs expected in a Nepali month (`month_start`); `entry_id` is the entry that paid it |
 | `savings_plans` | Goal items — target, collected, type, remarks |

@@ -28,3 +28,12 @@ services:
         sync: false
       - key: GOOGLE_CLIENT_ID
         sync: false
+      # Optional: notifications. Leave empty to keep them off.
+      - key: FIREBASE_SERVICE_ACCOUNT
+        sync: false
+      - key: FIREBASE_WEB_API_KEY
+        sync: false
+      - key: FIREBASE_WEB_APP_ID
+        sync: false
+      - key: FIREBASE_WEB_VAPID_KEY
+        sync: false
