@@ -45,6 +45,8 @@ func restoreBackup(tx *sqlx.Tx, userID string, doc backupDoc, replace bool) (res
 			`DELETE FROM spend_tags WHERE user_id = $1`,
 			`DELETE FROM debts WHERE user_id = $1`,
 			`DELETE FROM planned_costs WHERE user_id = $1`,
+			`DELETE FROM account_prefs WHERE user_id = $1`,
+			`DELETE FROM goal_places WHERE user_id = $1`,
 			`UPDATE transactions SET is_deleted = true WHERE user_id = $1`,
 		} {
 			if _, err := tx.Exec(q, userID); err != nil {
@@ -65,10 +67,10 @@ func restoreBackup(tx *sqlx.Tx, userID string, doc backupDoc, replace bool) (res
 		}
 		var id string
 		err := tx.Get(&id, `
-			INSERT INTO budget_months (user_id, name, start_date, end_date, starting_balance, total_net_income, budget, goal_fundamentals_pct, goal_fun_pct, goal_future_pct)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+			INSERT INTO budget_months (user_id, name, start_date, end_date, starting_balance, total_net_income, budget, goal_fundamentals_pct, goal_fun_pct, goal_future_pct, lent)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
 			ON CONFLICT (user_id, name) DO NOTHING RETURNING id`,
-			userID, m.Name, m.StartDate, m.EndDate, m.StartingBalance, m.TotalNetIncome, m.Budget, m.FundPct, m.FunPct, m.FuturePct)
+			userID, m.Name, m.StartDate, m.EndDate, m.StartingBalance+m.Lent, m.TotalNetIncome, m.Budget, m.FundPct, m.FunPct, m.FuturePct, m.Lent)
 		if errors.Is(err, errNoRows) {
 			n.Skipped++ // month already exists: never overwrite on merge
 			continue
@@ -104,6 +106,16 @@ func restoreBackup(tx *sqlx.Tx, userID string, doc backupDoc, replace bool) (res
 		n.Months++
 	}
 
+	for _, p := range doc.AccountPrefs {
+		if p.Account = trimLabel(p.Account); p.Account == "" {
+			continue
+		}
+		if err := saveAccountPref(tx, userID, p.Account, p.Savings, true); err != nil {
+			return n, err
+		}
+	}
+
+	newGoals := map[string]bool{}
 	for _, s := range doc.Savings {
 		if trimLabel(s.Name) == "" {
 			continue
@@ -115,6 +127,16 @@ func restoreBackup(tx *sqlx.Tx, userID string, doc backupDoc, replace bool) (res
 		}
 		if k, _ := res.RowsAffected(); k > 0 {
 			n.Savings++
+			newGoals[strings.ToLower(trimLabel(s.Name))] = true
+		}
+	}
+	for _, p := range doc.GoalPlaces {
+		goal, account := trimLabel(p.Goal), trimLabel(p.Account)
+		if account == "" || !(p.Amount > 0) || !newGoals[strings.ToLower(goal)] {
+			continue // a goal that was already here keeps its own
+		}
+		if err := addPlace(tx, userID, goal, account, p.Amount); err != nil {
+			return n, err
 		}
 	}
 
@@ -209,12 +231,13 @@ func restoreBackup(tx *sqlx.Tx, userID string, doc backupDoc, replace bool) (res
 	}
 
 	entryIDs := map[string]string{} // id in the backup -> id here
-	for _, t := range doc.Transactions {
+	for _, t := range append(doc.Transactions, doc.Loans...) {
 		desc := trimLabel(t.Description)
 		if t.Kind == "" {
 			t.Kind = "expense" // backups made before entries had a kind
 		}
-		if t.Kind != "expense" && t.Kind != "income" && t.Kind != "transfer" {
+		loan := t.Kind == "lent" || t.Kind == "borrowed"
+		if t.Kind != "expense" && t.Kind != "income" && t.Kind != "transfer" && !loan {
 			n.Skipped++
 			continue
 		}
@@ -223,18 +246,18 @@ func restoreBackup(tx *sqlx.Tx, userID string, doc backupDoc, replace bool) (res
 		for span := range restored {
 			linked = linked || (t.Linked && t.Date >= span[0] && t.Date <= span[1])
 		}
-		if desc == "" || t.Amount == 0 || (t.Amount < 0 && t.Kind != "expense") || !validDate(t.Date) {
+		if desc == "" || t.Amount == 0 || (t.Amount < 0 && t.Kind != "expense" && !loan) || !validDate(t.Date) {
 			n.Skipped++
 			continue
 		}
 		var id string
 		err := tx.Get(&id, `
-			INSERT INTO transactions (user_id, category_id, amount, description, transaction_date, kind, account, to_account, note, bucket, linked, created_at)
+			INSERT INTO transactions (user_id, category_id, amount, description, transaction_date, kind, account, to_account, note, bucket, linked, goal, created_at)
 			SELECT $1::uuid, (SELECT id FROM categories WHERE LOWER(name) = LOWER($5) AND user_id = $1::uuid LIMIT 1), $2::numeric, $3::text, $4::date,
-			       $6::text, $7::text, $8::text, $9::text, $10::text, $11::bool, clock_timestamp()
+			       $6::text, $7::text, $8::text, $9::text, $10::text, $11::bool, $12::text, clock_timestamp()
 			WHERE NOT EXISTS (SELECT 1 FROM transactions WHERE user_id = $1::uuid AND description = $3::text AND amount = $2::numeric AND transaction_date = $4::date AND is_deleted = false AND created_at < now())
 			RETURNING id`, // now() is when this restore began: two equal coffees in one backup are two entries
-			userID, t.Amount, desc, t.Date, t.CategoryName, t.Kind, trimLabel(t.Account), trimLabel(t.ToAccount), t.Note, t.Bucket, linked)
+			userID, t.Amount, desc, t.Date, t.CategoryName, t.Kind, trimLabel(t.Account), trimLabel(t.ToAccount), t.Note, t.Bucket, linked, trimLabel(t.Goal))
 		if errors.Is(err, errNoRows) {
 			continue // already here
 		}

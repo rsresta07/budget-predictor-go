@@ -89,6 +89,19 @@ func TestProjectMonth(t *testing.T) {
 	}
 }
 
+func TestSavingsAccountsAreNotSpendingMoney(t *testing.T) {
+	usual := Predict(months(year, func(int) map[string]float64 { return map[string]float64{"Food": 1000} }), Options{Target: "Poush 2083"})
+	m := MonthlySheet{Month: "Poush 2083", StartingBalance: 10000, SetAside: 2000}
+	if o := ProjectMonth(m, usual, 30, 1, 20); o.Saved != 2000 || o.KeptBack != 0 || o.SafeToSpend != 8000 {
+		t.Fatalf("a deposit is saved and leaves less to spend: %+v", o)
+	}
+	// 500 taken out of savings and spent: what is left does not change.
+	m.SetAside, m.Expenses = -500, []CategoryExpense{{Category: "Food", Bucket: "Fundamentals", Amount: 500}}
+	if o := ProjectMonth(m, usual, 30, 1, 0); o.Spent != 500 || o.SafeToSpend != 10000 {
+		t.Fatalf("%+v", o)
+	}
+}
+
 func TestOutlookCountsSteadyPayBeforeItArrives(t *testing.T) {
 	past := months(year, func(int) map[string]float64 { return map[string]float64{"Food": 15000} })
 	for i := range past.Months {

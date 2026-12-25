@@ -21,6 +21,10 @@ type AccountBalance struct {
 	Amount  float64 `json:"amount"`
 	// Currency is the ISO code the balance is held in; empty means NPR.
 	Currency string `json:"currency" db:"currency"`
+	// Savings: the person keeps this account apart from the money they spend.
+	Savings bool `json:"savings" db:"savings"`
+	// InGoals is goal money this account holds on top of Amount, in its currency. Only for the running month.
+	InGoals float64 `json:"in_goals,omitempty" db:"in_goals"`
 }
 
 type MonthlySheet struct {
@@ -33,6 +37,8 @@ type MonthlySheet struct {
 	Remaining       float64           `json:"remaining"`
 	Expenses        []CategoryExpense `json:"expenses"`
 	Accounts        []AccountBalance  `json:"accounts"`
+	// SetAside is the change of the savings accounts in this month; StartingBalance is without them.
+	SetAside float64 `json:"-"`
 	// Incomes is income by source; empty when only the total is known.
 	Incomes map[string]float64 `json:"-"`
 	// Festive is the share of the year's Dashain and Tihar days in this month.

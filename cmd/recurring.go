@@ -194,7 +194,7 @@ func applyItems(tx *sqlx.Tx, monthID string, m bs.Month, items []RecurringItem) 
 					return err
 				}
 			}
-			if err := moveGoal(tx, userID, it.Name, monthStart, it.Amount, "recurring"); err != nil {
+			if err := moveGoal(tx, userID, it.Name, monthStart, it.Amount, "recurring", ""); err != nil {
 				return err
 			}
 		}

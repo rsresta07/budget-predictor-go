@@ -107,6 +107,10 @@ func main() {
 	entries.POST("", cmd.CreateEntriesHandler)
 	entries.PUT("/:id", cmd.UpdateEntryHandler)
 
+	loans := e.Group("/loans")
+	loans.Use(cmd.JWTMiddleware)
+	loans.GET("", cmd.GetLoansHandler)
+
 	catGroup := e.Group("/categories")
 	catGroup.Use(cmd.JWTMiddleware)
 	catGroup.GET("", cmd.GetCategoriesHandler)
@@ -174,6 +178,7 @@ func main() {
 	budgetGroup.GET("/savings", cmd.GetSavingsPlansHandler)
 	budgetGroup.POST("/savings", cmd.UpsertSavingsPlanHandler)
 	budgetGroup.DELETE("/savings", cmd.DeleteSavingsPlanHandler)
+	budgetGroup.PUT("/accounts/savings", cmd.SetAccountSavingsHandler)
 	budgetGroup.POST("/savings/move", cmd.MoveGoalMoneyHandler)
 
 	// Start Server (This must be the LAST line)

@@ -40,7 +40,13 @@ type BudgetMonthDTO struct {
 	Days                int                    `json:"days"`            // length of this Nepali month (29-32)
 	DaysLeft            int                    `json:"days_left"`       // days remaining incl. today; 0 once the month is over
 	IsCurrent           bool                   `json:"is_current"`      // today falls inside this month
-	ClosingBalance      float64                `json:"closing_balance"` // starting balance + income - expenses
+	ClosingBalance      float64                `json:"closing_balance"` // starting balance + income - expenses - lent
+	// NPR in the savings accounts when the month began and now. Both are part of the balances above, so
+	// money to spend = starting_balance - set_aside_start, and money left = closing_balance - set_aside.
+	SetAsideStart float64 `json:"set_aside_start"`
+	SetAside      float64 `json:"set_aside"`
+	// Lent is what left the cash as loans; below 0 more came in. Neither spending nor income.
+	Lent float64 `json:"lent" db:"lent"`
 }
 
 // CreateMonthRequest adds a specific Nepali month. Both fields are optional:
@@ -79,7 +85,7 @@ func GetBudgetWorkspaceHandler(c echo.Context) error {
 	var months []BudgetMonthDTO
 	err := db.DB.Select(&months, `
 		SELECT id, name, to_char(start_date, 'YYYY-MM-DD') as start_date, to_char(end_date, 'YYYY-MM-DD') as end_date,
-		       starting_balance, total_net_income, budget, goal_fundamentals_pct, goal_fun_pct, goal_future_pct
+		       starting_balance, total_net_income, budget, goal_fundamentals_pct, goal_fun_pct, goal_future_pct, lent
 		FROM budget_months
 		WHERE user_id = $1
 		ORDER BY start_date DESC, created_at DESC`, userID)
@@ -104,6 +110,16 @@ func GetBudgetWorkspaceHandler(c echo.Context) error {
 		for _, e := range months[i].Expenses {
 			totalExp += e.Amount
 		}
+		// What came out of savings matters while the month runs; it says nothing about later months.
+		expenses := months[i].Expenses
+		if !months[i].IsCurrent {
+			expenses = nil
+			for _, e := range months[i].Expenses {
+				if e.Amount > 0 {
+					expenses = append(expenses, e)
+				}
+			}
+		}
 		bySource := make(map[string]float64, len(months[i].Incomes))
 		for _, in := range months[i].Incomes {
 			bySource[strings.ToLower(in.Source)] += in.Amount
@@ -116,12 +132,13 @@ func GetBudgetWorkspaceHandler(c echo.Context) error {
 			Festive:         festive,
 			OneOffs:         oneOffs[months[i].ID],
 			Month:           months[i].Name,
-			StartingBalance: months[i].StartingBalance,
+			StartingBalance: months[i].StartingBalance - months[i].SetAsideStart - months[i].Lent,
+			SetAside:        months[i].SetAside - months[i].SetAsideStart,
 			TotalNetIncome:  months[i].TotalNetIncome,
 			Budget:          months[i].Budget,
 			TotalExpense:    totalExp,
 			Remaining:       months[i].TotalNetIncome - totalExp,
-			Expenses:        months[i].Expenses,
+			Expenses:        expenses,
 			Accounts:        months[i].Accounts,
 			Incomes:         bySource,
 		})
@@ -220,7 +237,7 @@ func parsePageLimit(c echo.Context, defaultLimit int) (int, int, int) {
 	return pageArgs(c, defaultLimit)
 }
 
-// populateMonths loads incomes, expenses and accounts for all months in three queries, however many
+// populateMonths loads incomes, expenses and accounts for all months in four queries, however many
 // months there are: with a hosted database every query is a network round trip.
 func populateMonths(months []BudgetMonthDTO, now time.Time) error {
 	ids := make([]string, len(months))
@@ -254,11 +271,23 @@ func populateMonths(months []BudgetMonthDTO, now time.Time) error {
 		MonthID string `db:"month_id"`
 		xlsx.AccountBalance
 	}
-	if err := db.DB.Select(&accs, `SELECT month_id, account, amount, currency FROM month_accounts WHERE month_id = ANY($1) ORDER BY account`, pq.Array(ids)); err != nil {
+	if err := db.DB.Select(&accs, `SELECT a.month_id, a.account, a.amount, a.currency,
+		EXISTS (SELECT 1 FROM account_prefs p WHERE p.user_id = m.user_id AND p.savings AND LOWER(p.account) = LOWER(a.account)) AS savings,
+		CASE WHEN $2::date BETWEEN m.start_date AND m.end_date THEN ROUND(COALESCE((SELECT SUM(g.amount) FROM goal_places g
+			WHERE g.user_id = m.user_id AND LOWER(g.account) = LOWER(a.account)), 0) / COALESCE(r.npr_per_unit, 1), 2) ELSE 0 END AS in_goals
+		FROM month_accounts a JOIN budget_months m ON m.id = a.month_id LEFT JOIN exchange_rates r ON r.currency = a.currency
+		WHERE a.month_id = ANY($1) ORDER BY a.account`, pq.Array(ids), now.Format(dateLayout)); err != nil {
 		return err
 	}
 	for _, r := range accs {
 		at[r.MonthID].Accounts = append(at[r.MonthID].Accounts, r.AccountBalance)
+	}
+	aside, err := setAside(db.DB, ids)
+	if err != nil {
+		return err
+	}
+	for _, r := range aside {
+		at[r.MonthID].SetAsideStart, at[r.MonthID].SetAside = r.Start, r.Now
 	}
 	for i := range months {
 		finishMonth(&months[i], now)
@@ -272,7 +301,7 @@ func finishMonth(m *BudgetMonthDTO, now time.Time) {
 	for _, e := range m.Expenses {
 		spent += e.Amount
 	}
-	m.ClosingBalance = m.StartingBalance + m.TotalNetIncome - spent
+	m.ClosingBalance = m.StartingBalance + m.TotalNetIncome - spent - m.Lent
 
 	start, errS := time.Parse(dateLayout, m.StartDate)
 	end, errE := time.Parse(dateLayout, m.EndDate)
@@ -323,7 +352,7 @@ func GetBudgetHistoryHandler(c echo.Context) error {
 
 	query := `
 		SELECT bm.id, bm.name, to_char(bm.start_date, 'YYYY-MM-DD') as start_date, to_char(bm.end_date, 'YYYY-MM-DD') as end_date,
-		       bm.starting_balance, bm.total_net_income, bm.budget, bm.goal_fundamentals_pct, bm.goal_fun_pct, bm.goal_future_pct
+		       bm.starting_balance, bm.total_net_income, bm.budget, bm.goal_fundamentals_pct, bm.goal_fun_pct, bm.goal_future_pct, bm.lent
 		FROM budget_months bm
 		` + where + `
 		ORDER BY bm.start_date DESC, bm.created_at DESC
@@ -656,7 +685,7 @@ func UpdateBudgetMonthHandler(c echo.Context) error {
 	var expenseOrder []expKey
 	for _, exp := range req.Expenses {
 		cat := trimLabel(exp.Category)
-		if cat == "" || exp.Amount < 0 || !validBucket(exp.Bucket) {
+		if cat == "" || (exp.Amount < 0 && exp.Bucket != futureBucketName) || !validBucket(exp.Bucket) {
 			continue
 		}
 		key := expKey{strings.ToLower(cat), exp.Bucket}
@@ -834,7 +863,7 @@ func syncGoalDeposits(tx *sqlx.Tx, userID, monthID string, incoming map[string]f
 		if math.Abs(d) < 0.005 {
 			continue
 		}
-		if err := moveGoal(tx, userID, name, start, d, "deposit"); err != nil {
+		if err := moveGoal(tx, userID, name, start, d, "deposit", ""); err != nil {
 			return err
 		}
 	}
@@ -1002,6 +1031,8 @@ type UpsertSavingsPlanRequest struct {
 type SavingsSummary struct {
 	TotalSaved  float64 `json:"total_saved"`
 	TotalTarget float64 `json:"total_target"`
+	// Saved money counted up to each goal's own target; a goal without a target adds nothing.
+	TowardTarget float64 `json:"toward_target"`
 }
 
 // GetSavingsPlansHandler lists savings goals, one page at a time. Query: page, limit (max 20), search (name).
@@ -1016,8 +1047,10 @@ func GetSavingsPlansHandler(c echo.Context) error {
 		Total  int     `db:"total"`
 		Saved  float64 `db:"saved"`
 		Target float64 `db:"target"`
+		Toward float64 `db:"toward"`
 	}
-	if err := db.DB.Get(&sum, `SELECT COUNT(*) AS total, COALESCE(SUM(collected_total), 0) AS saved, COALESCE(SUM(target_amount), 0) AS target
+	if err := db.DB.Get(&sum, `SELECT COUNT(*) AS total, COALESCE(SUM(collected_total), 0) AS saved, COALESCE(SUM(target_amount), 0) AS target,
+		COALESCE(SUM(LEAST(collected_total, target_amount)), 0) AS toward
 		FROM savings_plans WHERE user_id = $1 AND ($2 = '' OR name ILIKE $3)`, userID, term, likePattern(term)); err != nil {
 		return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
 	}
@@ -1026,10 +1059,13 @@ func GetSavingsPlansHandler(c echo.Context) error {
 		WHERE user_id = $1 AND ($2 = '' OR name ILIKE $3) ORDER BY name LIMIT $4 OFFSET $5`, userID, term, likePattern(term), limit, offset); err != nil {
 		return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
 	}
+	if err := fillGoalMoney(userID, items); err != nil {
+		return fail(c, err)
+	}
 	if err := fillGoalPace(userID, items, time.Now()); err != nil {
 		return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
 	}
-	return c.JSON(http.StatusOK, makePage(items, sum.Total, page, limit, SavingsSummary{TotalSaved: sum.Saved, TotalTarget: sum.Target}))
+	return c.JSON(http.StatusOK, makePage(items, sum.Total, page, limit, SavingsSummary{TotalSaved: sum.Saved, TotalTarget: sum.Target, TowardTarget: sum.Toward}))
 }
 
 // UpsertSavingsPlanHandler creates or updates a savings goal for the authenticated user.
@@ -1092,6 +1128,11 @@ func UpsertSavingsPlanHandler(c echo.Context) error {
 			userID, name, monthStartFor(time.Now()).Format(dateLayout), d); err != nil {
 			return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		}
+		if d < 0 {
+			if err := movePlace(tx, userID, name, d, req.CollectedTotal, ""); err != nil {
+				return fail(c, err)
+			}
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
@@ -1112,6 +1153,9 @@ func DeleteSavingsPlanHandler(c echo.Context) error {
 		return c.JSON(http.StatusBadRequest, map[string]string{"error": "name is required"})
 	}
 
+	if _, err := db.DB.Exec(`DELETE FROM goal_places WHERE user_id = $1 AND LOWER(goal) = LOWER($2)`, userID, name); err != nil {
+		return fail(c, err)
+	}
 	if _, err := db.DB.Exec(`DELETE FROM savings_ledger WHERE user_id = $1 AND LOWER(name) = LOWER($2)`, userID, name); err != nil {
 		return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
 	}

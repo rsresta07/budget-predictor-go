@@ -140,6 +140,8 @@ type NetWorthPoint struct {
 	Liabilities float64 `json:"liabilities" db:"liabilities"`
 	// Savings is what the savings goals held at the start of that month, rebuilt from the savings ledger.
 	Savings float64 `json:"savings" db:"-"`
+	// Loans is what others owed you minus what you owed them at the end of that month.
+	Loans float64 `json:"loans" db:"loans"`
 	// Unassigned is income the month sheet holds that no account balance reflects yet (newest point only).
 	Unassigned float64 `json:"unassigned" db:"-"`
 	NetWorth   float64 `json:"net_worth" db:"-"`
@@ -163,10 +165,12 @@ func GetNetWorthHandler(c echo.Context) error {
 	}
 	points := []NetWorthPoint{}
 	if err := db.DB.Select(&points, `
-		SELECT name, start_date, assets, liabilities, unconverted FROM (
+		SELECT name, start_date, assets, liabilities, loans, unconverted FROM (
 			SELECT m.name, TO_CHAR(m.start_date, 'YYYY-MM-DD') AS start_date, m.start_date AS sd,
 			  COALESCE((SELECT SUM(a.amount * COALESCE(r.npr_per_unit, CASE WHEN a.currency = 'NPR' THEN 1 ELSE 0 END))
 			     FROM month_accounts a LEFT JOIN exchange_rates r ON r.currency = a.currency WHERE a.month_id = m.id), 0) AS assets,
+			  COALESCE((SELECT SUM(CASE t.kind WHEN 'lent' THEN t.amount ELSE -t.amount END) FROM transactions t
+			     WHERE t.user_id = m.user_id AND t.is_deleted = false AND t.linked AND t.kind IN ('lent', 'borrowed') AND t.transaction_date <= m.end_date), 0) AS loans,
 			  EXISTS (SELECT 1 FROM month_accounts a LEFT JOIN exchange_rates r ON r.currency = a.currency
 			     WHERE a.month_id = m.id AND a.currency <> 'NPR' AND r.currency IS NULL) AS unconverted,
 			  COALESCE((SELECT SUM(b.balance) FROM debts d
@@ -181,7 +185,7 @@ func GetNetWorthHandler(c echo.Context) error {
 	if n := len(points); n > 0 {
 		var closing float64
 		if err := db.DB.Get(&closing, `
-			SELECT m.starting_balance + m.total_net_income - COALESCE((SELECT SUM(e.amount) FROM month_expenses e WHERE e.month_id = m.id), 0)
+			SELECT m.starting_balance + m.total_net_income - m.lent - COALESCE((SELECT SUM(e.amount) FROM month_expenses e WHERE e.month_id = m.id), 0)
 			FROM budget_months m WHERE m.user_id = $1 AND m.start_date <= $2 ORDER BY m.start_date DESC LIMIT 1`,
 			userID, now.Format(dateLayout)); err != nil {
 			return fail(c, err)
@@ -207,7 +211,7 @@ func GetNetWorthHandler(c echo.Context) error {
 		}
 	}
 	for i := range points {
-		points[i].NetWorth = points[i].Assets + points[i].Unassigned + points[i].Savings - points[i].Liabilities
+		points[i].NetWorth = points[i].Assets + points[i].Unassigned + points[i].Savings + points[i].Loans - points[i].Liabilities
 	}
 	return c.JSON(http.StatusOK, points)
 }
@@ -433,7 +437,7 @@ func buildCashFlow(opening float64, items []RecurringItem, from, to time.Time) C
 }
 
 // GetCashFlowHandler projects recurring income and bills from today to the end of next month,
-// starting from the account balances of the current month.
+// starting from the balances of the current month's accounts that are for spending.
 func GetCashFlowHandler(c echo.Context) error {
 	userID, ok := uid(c)
 	if !ok {
@@ -451,7 +455,8 @@ func GetCashFlowHandler(c echo.Context) error {
 		SELECT COALESCE(SUM(a.amount * COALESCE(r.npr_per_unit, CASE WHEN a.currency = 'NPR' THEN 1 ELSE 0 END)), 0)
 		FROM month_accounts a JOIN budget_months m ON m.id = a.month_id
 		LEFT JOIN exchange_rates r ON r.currency = a.currency
-		WHERE m.user_id = $1 AND m.name = $2`, userID, bs.Containing(now).Label()); err != nil {
+		WHERE m.user_id = $1 AND m.name = $2
+		  AND NOT EXISTS (SELECT 1 FROM account_prefs p WHERE p.user_id = m.user_id AND p.savings AND LOWER(p.account) = LOWER(a.account))`, userID, bs.Containing(now).Label()); err != nil {
 		return fail(c, err)
 	}
 	var items []RecurringItem

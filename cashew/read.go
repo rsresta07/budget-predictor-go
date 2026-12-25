@@ -54,13 +54,13 @@ type goal struct {
 }
 
 type txn struct {
-	ID, Name, Note, Category, Sub, Wallet, Goal, Loan string
-	Amount                                            float64
-	Date                                              time.Time
-	Income, Paid, Skipped                             bool
-	Type                                              int
-	Every, Unit                                       int // repeats every Every × Unit
-	End                                               time.Time
+	ID, Name, Note, Category, Sub, Wallet, Goal, Loan, Pair string
+	Amount                                                  float64
+	Date                                                    time.Time
+	Income, Paid, Skipped                                   bool
+	Type                                                    int
+	Every, Unit                                             int // repeats every Every × Unit
+	End                                                     time.Time
 }
 
 type budget struct {
@@ -225,12 +225,12 @@ func (r reader) all() (*Data, error) {
 		return nil, err
 	}
 	if err := r.each("transactions", []string{
-		"transaction_pk", "name", "note", "category_fk", "sub_category_fk", "wallet_fk", "objective_fk", "objective_loan_fk",
+		"transaction_pk", "name", "note", "category_fk", "sub_category_fk", "wallet_fk", "objective_fk", "objective_loan_fk", "paired_transaction_fk",
 		"amount|0", "date_created|0", "income|0", "paid|0", "skip_paid|0", "type|-1", "period_length|0", "reoccurrence|0", "end_date|0",
 	}, func(scan func(...any) error) error {
 		var t txn
 		var date, end int64
-		err := scan(&t.ID, &t.Name, &t.Note, &t.Category, &t.Sub, &t.Wallet, &t.Goal, &t.Loan,
+		err := scan(&t.ID, &t.Name, &t.Note, &t.Category, &t.Sub, &t.Wallet, &t.Goal, &t.Loan, &t.Pair,
 			&t.Amount, &date, &t.Income, &t.Paid, &t.Skipped, &t.Type, &t.Every, &t.Unit, &end)
 		t.Date, t.End = r.at(date), r.at(end)
 		d.txns = append(d.txns, t)
