@@ -3,6 +3,7 @@ package cmd
 import (
 	"budget-predictor/db"
 	"errors"
+	"fmt"
 	"math"
 	"net/http"
 	"strings"
@@ -15,16 +16,20 @@ import (
 // Entry is one thing that happened to the money. The month sheet, the account balances and the savings
 // goals all follow from it, so they are only ever changed together, here.
 type Entry struct {
-	Kind      string  `json:"kind" db:"kind"` // expense, income or transfer
+	Kind      string  `json:"kind" db:"kind"` // expense, income, transfer, lent or borrowed
 	Category  string  `json:"category" db:"category"`
-	Name      string  `json:"name" db:"name"`
+	Name      string  `json:"name" db:"name"`     // for a loan, the other person
 	Amount    float64 `json:"amount" db:"amount"` // NPR; for a transfer, in the sending account's currency
 	Date      string  `json:"date" db:"date"`
 	Account   string  `json:"account" db:"account"`
 	ToAccount string  `json:"to_account" db:"to_account"`
 	Bucket    string  `json:"bucket" db:"bucket"`
 	Note      string  `json:"note" db:"note"`
+	// Goal paid for this entry, or received it when it is income or borrowed.
+	Goal string `json:"goal" db:"goal"`
 }
+
+func (e Entry) isLoan() bool { return e.Kind == "lent" || e.Kind == "borrowed" }
 
 // entryError is a problem the person can fix, as opposed to a server fault.
 type entryError string
@@ -37,11 +42,11 @@ func (e *Entry) normalise() error {
 	e.Kind = strings.ToLower(strings.TrimSpace(e.Kind))
 	e.Category, e.Name = trimLabel(e.Category), trimLabel(e.Name)
 	e.Account, e.ToAccount = trimLabel(e.Account), trimLabel(e.ToAccount)
-	e.Note = strings.TrimSpace(e.Note)
+	e.Note, e.Goal = strings.TrimSpace(e.Note), trimLabel(e.Goal)
 	if len(e.Note) > 2000 {
 		return entryError("The note is too long.")
 	}
-	refund := e.Kind == "expense" && e.Amount < 0 // money back lowers the category
+	refund := (e.Kind == "expense" || e.isLoan()) && e.Amount < 0 // money back lowers the category, or the loan
 	if !(e.Amount > 0 || refund) || math.Abs(e.Amount) > maxEntryAmount {
 		return entryError("Enter an amount greater than 0.")
 	}
@@ -55,19 +60,28 @@ func (e *Entry) normalise() error {
 			return entryError("Choose needs, wants or savings.")
 		}
 		e.ToAccount = ""
+		if e.Bucket == futureBucketName {
+			e.Goal = "" // the category is the goal
+		}
 	case "income":
 		e.Bucket, e.ToAccount = "", ""
 	case "transfer":
 		if e.Account == "" || e.ToAccount == "" || strings.EqualFold(e.Account, e.ToAccount) {
 			return entryError("Pick two different accounts to move money between.")
 		}
-		e.Category, e.Bucket = "", ""
+		e.Category, e.Bucket, e.Goal = "", "", ""
 		if e.Name == "" {
 			e.Name = "Transfer"
 		}
 		return nil
+	case "lent", "borrowed":
+		if e.Name == "" {
+			return entryError(map[string]string{"lent": "Enter who you lent it to.", "borrowed": "Enter who you borrowed it from."}[e.Kind])
+		}
+		e.Category, e.Bucket, e.ToAccount = "", "", ""
+		return nil
 	default:
-		return entryError("Choose spending, income or transfer.")
+		return entryError("Choose spending, income, a loan or transfer.")
 	}
 	if e.Category == "" {
 		return entryError("Choose a category.")
@@ -103,12 +117,12 @@ func applyEntry(tx *sqlx.Tx, userID, actorID string, e Entry, sign float64, rate
 		if err != nil {
 			return err
 		}
-		if sign > 0 && e.Amount < 0 && math.Abs(applied-change) >= 0.005 {
+		if sign > 0 && e.Amount < 0 && e.Bucket != futureBucketName && math.Abs(applied-change) >= 0.005 {
 			return entryError("You can't get back more than you spent on " + e.Category + " that month. Record it as income instead.")
 		}
 		cash = -applied
 		if e.Bucket == futureBucketName {
-			if err := moveGoal(tx, userID, e.Category, m.Start, applied, "deposit"); err != nil {
+			if err := moveGoal(tx, userID, e.Category, m.Start, applied, "deposit", e.Account); err != nil {
 				return err
 			}
 		}
@@ -136,6 +150,23 @@ func applyEntry(tx *sqlx.Tx, userID, actorID string, e Entry, sign float64, rate
 		}
 	}
 
+	if e.isLoan() {
+		cash = -change
+		if e.Kind == "borrowed" {
+			cash = change
+		}
+		if _, err := tx.Exec(`UPDATE budget_months SET lent = lent - $2::numeric WHERE id = $1`, m.ID, cash); err != nil {
+			return err
+		}
+	}
+	if e.Goal != "" {
+		// The goal takes the difference instead of the month's cash; its share of the account changes with it.
+		if err := applyToGoal(tx, userID, m.ID, m.Start, e, cash, sign > 0); err != nil {
+			return err
+		}
+		cash = 0
+	}
+
 	// Later months started from what this one left, so they move by the same amount.
 	if _, err := tx.Exec(`UPDATE budget_months SET source = '',
 		starting_balance = starting_balance + CASE WHEN start_date > $2 THEN $3::numeric ELSE 0 END
@@ -146,6 +177,8 @@ func applyEntry(tx *sqlx.Tx, userID, actorID string, e Entry, sign float64, rate
 		return shiftAccounts(tx, userID, m.ID, m.Start, account, amount, currency, sign > 0, rates)
 	}
 	switch {
+	case e.Goal != "":
+		return nil
 	case e.Kind == "transfer":
 		from, err := accountCurrency(tx, m.ID, e.Account)
 		if err != nil {
@@ -155,7 +188,7 @@ func applyEntry(tx *sqlx.Tx, userID, actorID string, e Entry, sign float64, rate
 			return err
 		}
 		return move(e.ToAccount, change, from)
-	case e.Account != "" && e.Kind == "income":
+	case e.Account != "" && (e.Kind == "income" || e.Kind == "borrowed"):
 		return move(e.Account, change, baseCurrency)
 	case e.Account != "":
 		return move(e.Account, -change, baseCurrency)
@@ -163,9 +196,71 @@ func applyEntry(tx *sqlx.Tx, userID, actorID string, e Entry, sign float64, rate
 	return nil
 }
 
+func applyToGoal(tx *sqlx.Tx, userID, monthID string, start time.Time, e Entry, cash float64, adding bool) error {
+	var held float64
+	err := tx.Get(&held, `SELECT collected_total FROM savings_plans WHERE user_id = $1 AND LOWER(name) = LOWER($2) FOR UPDATE`, userID, e.Goal)
+	if errors.Is(err, errNoRows) {
+		if adding {
+			return entryError("That goal no longer exists.")
+		}
+	} else if err != nil {
+		return err
+	} else if adding && held+cash < -0.004 {
+		return entryError(fmt.Sprintf("%s holds only NPR %.2f.", e.Goal, held))
+	}
+	if _, err := shiftRow(tx, "month_expenses", "category", monthID, e.Goal, futureBucketName, cash); err != nil {
+		return err
+	}
+	return moveGoal(tx, userID, e.Goal, start, cash, "entry", e.Account)
+}
+
+// Loan is what is still open with one person.
+type Loan struct {
+	Kind   string  `json:"kind" db:"kind"` // lent or borrowed
+	Person string  `json:"person" db:"person"`
+	Amount float64 `json:"amount" db:"amount"`
+	Since  string  `json:"since" db:"since"`
+}
+
+// GetLoansHandler lists everyone with an open loan, largest first.
+func GetLoansHandler(c echo.Context) error {
+	userID, ok := uid(c)
+	if !ok {
+		return nil
+	}
+	out := []Loan{}
+	if err := db.DB.Select(&out, `SELECT kind, MIN(description) AS person, SUM(amount) AS amount, TO_CHAR(MIN(transaction_date), 'YYYY-MM-DD') AS since
+		FROM transactions WHERE user_id = $1 AND is_deleted = false AND linked AND kind IN ('lent', 'borrowed')
+		GROUP BY kind, LOWER(description) HAVING SUM(amount) >= 0.005 ORDER BY SUM(amount) DESC`, userID); err != nil {
+		return fail(c, err)
+	}
+	return c.JSON(http.StatusOK, out)
+}
+
+// checkLoan refuses a change after which someone gave back more than they got.
+func checkLoan(tx *sqlx.Tx, userID string, e Entry) error {
+	if !e.isLoan() {
+		return nil
+	}
+	var open float64
+	if err := tx.Get(&open, `SELECT COALESCE(SUM(amount), 0) FROM transactions
+		WHERE user_id = $1 AND is_deleted = false AND linked AND kind = $2 AND LOWER(description) = LOWER($3)`, userID, e.Kind, e.Name); err != nil {
+		return err
+	}
+	if open >= -0.004 {
+		return nil
+	}
+	if e.Kind == "lent" {
+		return entryError(e.Name + " would have given back more than you lent.")
+	}
+	return entryError("You would have paid " + e.Name + " back more than you borrowed.")
+}
+
 // shiftRow changes one line of a month and returns the change really made: a line that was lowered by
-// hand can hold less than the entry being removed, and never goes below zero.
+// hand can hold less than the entry being removed. Only a savings line goes below zero: more came out of
+// the goal than went in.
 func shiftRow(tx *sqlx.Tx, table, label, monthID, name, bucket string, change float64) (float64, error) {
+	savings := bucket == futureBucketName
 	where, args := `month_id = $1 AND LOWER(`+label+`) = LOWER($2)`, []interface{}{monthID, name}
 	if table == "month_expenses" {
 		where, args = where+` AND bucket = $3`, append(args, bucket)
@@ -176,7 +271,7 @@ func shiftRow(tx *sqlx.Tx, table, label, monthID, name, bucket string, change fl
 	}
 	err := tx.Get(&row, `SELECT id, amount FROM `+table+` WHERE `+where+` LIMIT 1`, args...)
 	if errors.Is(err, errNoRows) {
-		if change <= 0 {
+		if math.Abs(change) < 0.005 || (change < 0 && !savings) {
 			return 0, nil
 		}
 		if table == "month_expenses" {
@@ -189,8 +284,11 @@ func shiftRow(tx *sqlx.Tx, table, label, monthID, name, bucket string, change fl
 	if err != nil {
 		return 0, err
 	}
-	next := math.Max(0, row.Amount+change)
-	if next < 0.005 {
+	next := row.Amount + change
+	if !savings {
+		next = math.Max(0, next)
+	}
+	if math.Abs(next) < 0.005 {
 		_, err = tx.Exec(`DELETE FROM `+table+` WHERE id = $1`, row.ID)
 	} else {
 		_, err = tx.Exec(`UPDATE `+table+` SET amount = $2 WHERE id = $1`, row.ID, next)
@@ -282,10 +380,13 @@ func saveEntry(tx *sqlx.Tx, userID, actorID string, e Entry, rates map[string]fl
 		return "", err
 	}
 	var id string
-	err = tx.Get(&id, `INSERT INTO transactions (user_id, category_id, amount, description, transaction_date, kind, account, to_account, note, bucket, linked, created_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, true, clock_timestamp()) RETURNING id`,
-		userID, cat, e.Amount, e.Name, e.Date, e.Kind, e.Account, e.ToAccount, e.Note, e.Bucket)
-	return id, err
+	err = tx.Get(&id, `INSERT INTO transactions (user_id, category_id, amount, description, transaction_date, kind, account, to_account, note, bucket, goal, linked, created_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, true, clock_timestamp()) RETURNING id`,
+		userID, cat, e.Amount, e.Name, e.Date, e.Kind, e.Account, e.ToAccount, e.Note, e.Bucket, e.Goal)
+	if err != nil {
+		return "", err
+	}
+	return id, checkLoan(tx, userID, e)
 }
 
 // CreateEntriesHandler saves one or more entries, all or none (a split receipt is several).
@@ -342,7 +443,7 @@ type storedEntry struct {
 func lockEntry(tx *sqlx.Tx, userID, id string) (storedEntry, error) {
 	var s storedEntry
 	err := tx.Get(&s, `SELECT t.kind, COALESCE(c.name, '') AS category, t.description AS name, t.amount,
-		TO_CHAR(t.transaction_date, 'YYYY-MM-DD') AS date, t.account, t.to_account, t.bucket, t.note, t.linked
+		TO_CHAR(t.transaction_date, 'YYYY-MM-DD') AS date, t.account, t.to_account, t.bucket, t.note, t.goal, t.linked
 		FROM transactions t LEFT JOIN categories c ON c.id = t.category_id
 		WHERE t.id::text = $1 AND t.user_id = $2 AND t.is_deleted = false FOR UPDATE OF t`, id, userID)
 	return s, err
@@ -391,9 +492,14 @@ func UpdateEntryHandler(c echo.Context) error {
 		return fail(c, err)
 	}
 	if _, err := tx.Exec(`UPDATE transactions SET category_id = $3, amount = $4, description = $5, transaction_date = $6, kind = $7,
-		account = $8, to_account = $9, note = $10, bucket = $11 WHERE id::text = $1 AND user_id = $2`,
-		c.Param("id"), userID, cat, e.Amount, e.Name, e.Date, e.Kind, e.Account, e.ToAccount, e.Note, e.Bucket); err != nil {
+		account = $8, to_account = $9, note = $10, bucket = $11, goal = $12 WHERE id::text = $1 AND user_id = $2`,
+		c.Param("id"), userID, cat, e.Amount, e.Name, e.Date, e.Kind, e.Account, e.ToAccount, e.Note, e.Bucket, e.Goal); err != nil {
 		return fail(c, err)
+	}
+	for _, x := range []Entry{old.Entry, e} {
+		if err := checkLoan(tx, userID, x); err != nil {
+			return entryFail(c, err)
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return fail(c, err)
@@ -430,6 +536,9 @@ func DeleteTransactionHandler(c echo.Context) error {
 	}
 	if _, err := tx.Exec(`UPDATE transactions SET is_deleted = true WHERE id::text = $1 AND user_id = $2`, c.Param("id"), userID); err != nil {
 		return fail(c, err)
+	}
+	if err := checkLoan(tx, userID, old.Entry); err != nil {
+		return entryFail(c, err)
 	}
 	if err := tx.Commit(); err != nil {
 		return fail(c, err)

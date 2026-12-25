@@ -20,8 +20,9 @@ const futureBucketName = "Future You"
 
 // moveGoal changes a savings goal's collected amount by delta (never below zero) and records
 // the movement in the ledger against a Nepali month, so the goal has a history. A name with no
-// goal is not an error: only goals named like the expense are touched.
-func moveGoal(tx *sqlx.Tx, userID, name string, monthStart time.Time, delta float64, kind string) error {
+// goal is not an error: only goals named like the expense are touched. account is where the money came from
+// or went to, if known: it is where the goal's money is kept.
+func moveGoal(tx *sqlx.Tx, userID, name string, monthStart time.Time, delta float64, kind, account string) error {
 	var cur struct {
 		Name      string  `db:"name"`
 		Collected float64 `db:"collected_total"`
@@ -42,7 +43,95 @@ func moveGoal(tx *sqlx.Tx, userID, name string, monthStart time.Time, delta floa
 	}
 	_, err = tx.Exec(`INSERT INTO savings_ledger (user_id, name, month_start, delta, kind) VALUES ($1, $2, $3, $4, $5)`,
 		userID, cur.Name, monthStart.Format(dateLayout), applied, kind)
+	if err != nil {
+		return err
+	}
+	return movePlace(tx, userID, cur.Name, applied, cur.Collected+applied, trimLabel(account))
+}
+
+// GoalMoney is NPR of a goal by account.
+type GoalMoney struct {
+	Account string  `json:"account" db:"account"`
+	Amount  float64 `json:"amount" db:"amount"`
+}
+
+func addPlace(q sqlx.Execer, userID, goal, account string, amount float64) error {
+	_, err := q.Exec(`INSERT INTO goal_places (user_id, goal, account, amount) VALUES ($1, $2, $3, $4)
+		ON CONFLICT (user_id, LOWER(goal), LOWER(account)) DO UPDATE SET amount = goal_places.amount + EXCLUDED.amount`, userID, goal, account, amount)
 	return err
+}
+
+// movePlace keeps goal_places in step with a goal that now holds collected. Money put in stays in the account
+// it came from. Money taken out leaves the named account first, then the fullest; with no name, whatever no
+// account is known for goes first.
+func movePlace(tx *sqlx.Tx, userID, goal string, delta, collected float64, account string) error {
+	if delta > 0 {
+		if account == "" {
+			return nil
+		}
+		return addPlace(tx, userID, goal, account, delta)
+	}
+	var places []GoalMoney
+	if err := tx.Select(&places, `SELECT account, amount FROM goal_places WHERE user_id = $1 AND LOWER(goal) = LOWER($2)
+		ORDER BY LOWER(account) = LOWER($3) DESC, amount DESC`, userID, goal, account); err != nil || len(places) == 0 {
+		return err
+	}
+	need := -delta
+	if !strings.EqualFold(places[0].Account, account) {
+		need = -collected
+		for _, p := range places {
+			need += p.Amount
+		}
+	}
+	for _, p := range places {
+		take := math.Min(need, p.Amount)
+		if take < 0.005 {
+			break
+		}
+		need -= take
+		if _, err := tx.Exec(`UPDATE goal_places SET amount = amount - $4 WHERE user_id = $1 AND LOWER(goal) = LOWER($2) AND account = $3`, userID, goal, p.Account, take); err != nil {
+			return err
+		}
+	}
+	_, err := tx.Exec(`DELETE FROM goal_places WHERE user_id = $1 AND amount < 0.005`, userID)
+	return err
+}
+
+// fillGoalMoney says where each goal's money is kept and where it came from.
+func fillGoalMoney(userID string, goals []SavingsGoal) error {
+	at := map[string]*SavingsGoal{}
+	names := make([]string, len(goals))
+	for i := range goals {
+		names[i] = strings.ToLower(goals[i].Name)
+		at[names[i]] = &goals[i]
+		goals[i].Places, goals[i].Sources = []GoalMoney{}, []GoalMoney{}
+	}
+	var rows []struct {
+		Goal string `db:"goal"`
+		In   bool   `db:"came_in"`
+		GoalMoney
+	}
+	if err := db.DB.Select(&rows, `
+		SELECT LOWER(goal) AS goal, false AS came_in, account, amount FROM goal_places WHERE user_id = $1 AND LOWER(goal) = ANY($2)
+		UNION ALL
+		SELECT goal, true, account, SUM(amount) FROM (
+			SELECT CASE WHEN t.kind = 'income' THEN LOWER(t.goal) ELSE LOWER(c.name) END AS goal,
+			       CASE WHEN t.kind = 'income' THEN COALESCE(c.name, '') ELSE t.account END AS account, t.amount
+			FROM transactions t LEFT JOIN categories c ON c.id = t.category_id
+			WHERE t.user_id = $1 AND t.is_deleted = false AND t.linked AND t.amount > 0
+			  AND (`+entryKind+` = 'saving' OR (t.kind = 'income' AND t.goal <> ''))) moves
+		WHERE goal = ANY($2) GROUP BY goal, account
+		ORDER BY amount DESC`, userID, pq.Array(names)); err != nil {
+		return err
+	}
+	for _, r := range rows {
+		if g := at[r.Goal]; r.In {
+			g.Sources = append(g.Sources, r.GoalMoney)
+		} else {
+			g.Places = append(g.Places, r.GoalMoney)
+		}
+	}
+	return nil
 }
 
 // monthStartOf returns the first day of a stored month.
@@ -82,6 +171,10 @@ type SavingsGoal struct {
 	// MonthlyPace is the average deposit per month over the last finished months (or this month if none).
 	MonthlyPace float64 `json:"monthly_pace" db:"-"`
 	PaceMonths  int     `json:"pace_months" db:"-"`
+	// Places: the accounts that hold the money now. Sources: the accounts it was put in from, or the income
+	// that went straight in; an empty account means it was not written down.
+	Places  []GoalMoney `json:"places" db:"-"`
+	Sources []GoalMoney `json:"sources" db:"-"`
 }
 
 const paceWindow = 3

@@ -10,6 +10,7 @@ import (
 	"math"
 	"net/http"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -154,6 +155,10 @@ type cashewAccount struct {
 	Name     string  `json:"name"`
 	Amount   float64 `json:"amount"`
 	Currency string  `json:"currency"`
+	// Savings is the choice made before or, for a new account, a suggestion.
+	Savings bool `json:"savings"`
+	// InGoals is goal money it holds on top of Amount (NPR).
+	InGoals float64 `json:"in_goals"`
 }
 
 type cashewPreview struct {
@@ -250,8 +255,28 @@ func PreviewCashewHandler(c echo.Context) error {
 		a, b := p.Categories[i], p.Categories[j]
 		return a.Total > b.Total || (a.Total == b.Total && a.Name < b.Name)
 	})
+	prefs, err := accountPrefs(db.DB, userID)
+	if err != nil {
+		return fail(c, err)
+	}
+	savesIn := func(account string) bool {
+		for _, p := range prefs {
+			if strings.EqualFold(p.Account, account) {
+				return p.Savings
+			}
+		}
+		return slices.Contains(res.SavingsAccounts, account)
+	}
 	for _, a := range res.Months[len(res.Months)-1].Accounts {
-		p.Accounts = append(p.Accounts, cashewAccount(a))
+		var inGoals float64
+		for _, g := range res.Goals {
+			for _, r := range g.Places {
+				if r.Name == a.Name {
+					inGoals += r.Amount
+				}
+			}
+		}
+		p.Accounts = append(p.Accounts, cashewAccount{a.Name, a.Amount, a.Currency, savesIn(a.Name), math.Round(inGoals*100) / 100})
 	}
 	for _, g := range res.Goals {
 		inApp := false
@@ -281,6 +306,9 @@ type cashewOptions struct {
 	Goals        bool              `json:"goals"`
 	Recurring    bool              `json:"recurring"`
 	Limits       bool              `json:"limits"`
+	// SavingsAccounts are the accounts kept apart from spending. Left out: earlier choices stay and new
+	// accounts follow the suggestion.
+	SavingsAccounts *[]string `json:"savings_accounts"`
 }
 
 type cashewCounts struct {
@@ -388,7 +416,7 @@ func importCashew(tx *sqlx.Tx, userID string, res *cashew.Result, opt cashewOpti
 		if exists {
 			// A budget set in the app stays when Cashew has none for that month.
 			if _, err := tx.Exec(`UPDATE budget_months SET starting_balance = $2, total_net_income = $3,
-				source = 'cashew', budget = CASE WHEN $4::numeric > 0 THEN $4::numeric ELSE budget END WHERE id = $1`, id, m.Start, income, m.Budget); err != nil {
+				source = 'cashew', budget = CASE WHEN $4::numeric > 0 THEN $4::numeric ELSE budget END, lent = $5 WHERE id = $1`, id, m.Start, income, m.Budget, m.Lent); err != nil {
 				return n, err
 			}
 			for _, t := range []string{"month_incomes", "month_expenses", "month_accounts"} {
@@ -398,9 +426,9 @@ func importCashew(tx *sqlx.Tx, userID string, res *cashew.Result, opt cashewOpti
 			}
 		} else {
 			start, end := m.BS.Range()
-			if err := tx.Get(&id, `INSERT INTO budget_months (user_id, name, start_date, end_date, starting_balance, total_net_income, budget, goal_fundamentals_pct, goal_fun_pct, goal_future_pct, source)
-				VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'cashew') RETURNING id`,
-				userID, m.BS.Label(), start.Format(dateLayout), end.Format(dateLayout), m.Start, income, m.Budget, pct.Fund, pct.Fun, pct.Future); err != nil {
+			if err := tx.Get(&id, `INSERT INTO budget_months (user_id, name, start_date, end_date, starting_balance, total_net_income, budget, goal_fundamentals_pct, goal_fun_pct, goal_future_pct, lent, source)
+				VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'cashew') RETURNING id`,
+				userID, m.BS.Label(), start.Format(dateLayout), end.Format(dateLayout), m.Start, income, m.Budget, pct.Fund, pct.Fun, pct.Future, m.Lent); err != nil {
 				return n, err
 			}
 		}
@@ -411,6 +439,16 @@ func importCashew(tx *sqlx.Tx, userID string, res *cashew.Result, opt cashewOpti
 			n.MonthsAdded++
 		}
 		if err := insertCashewRows(tx, id, m, bucketOf); err != nil {
+			return n, err
+		}
+	}
+
+	for _, a := range res.Months[len(res.Months)-1].Accounts {
+		chosen := res.SavingsAccounts
+		if opt.SavingsAccounts != nil {
+			chosen = *opt.SavingsAccounts
+		}
+		if err := saveAccountPref(tx, userID, a.Name, slices.Contains(chosen, a.Name), opt.SavingsAccounts == nil); err != nil {
 			return n, err
 		}
 	}
@@ -527,6 +565,14 @@ func importCashewGoal(tx *sqlx.Tx, userID string, g cashew.Goal, replace bool) (
 			return false, err
 		}
 	}
+	if _, err := tx.Exec(`DELETE FROM goal_places WHERE user_id = $1 AND LOWER(goal) = LOWER($2)`, userID, name); err != nil {
+		return false, err
+	}
+	for _, p := range g.Places {
+		if err := addPlace(tx, userID, name, p.Name, p.Amount); err != nil {
+			return false, err
+		}
+	}
 	for m, delta := range g.Moves {
 		if math.Abs(delta) < 0.005 {
 			continue
@@ -561,9 +607,9 @@ func recurringFromCashew(r cashew.Recurring, bucketOf func(string) string) Recur
 // importCashewTransactions sends everything in a few statements: a hosted database is a network hop away.
 // written holds the months whose totals now come from this file; only their entries count towards a month.
 func importCashewTransactions(tx *sqlx.Tx, userID string, res *cashew.Result, written map[string]bool, replace bool, bucketOf func(string) string) (int, error) {
-	var ids, names, catOf, dates, kinds, accounts, notes, buckets []string
+	var ids, names, catOf, dates, kinds, accounts, toAccounts, notes, buckets, goals []string
 	var amounts []float64
-	var linked []bool
+	var linked, ours []bool // ours: the month comes from this file, so the entry may change too
 	income := map[string]bool{}
 	var from, to []string // the written months, to clear what was entered here for them
 	for _, m := range res.Months {
@@ -573,19 +619,24 @@ func importCashewTransactions(tx *sqlx.Tx, userID string, res *cashew.Result, wr
 		}
 	}
 	for _, t := range res.Transactions {
-		kind, bucket := "expense", ""
-		if t.Income {
-			kind, income[t.Category] = "income", true
-		} else if bucket = bucketOf(t.Category); t.Saving {
+		bucket := ""
+		switch {
+		case t.Saving:
 			bucket = futureBucketName
+		case t.Kind == "income":
+			income[t.Category] = true
+		case t.Kind == "expense":
+			bucket = bucketOf(t.Category)
 		}
+		inFile := written[bs.Containing(t.Date).Label()]
 		ids = append(ids, "cashew:"+t.ID)
 		names = append(names, t.Name)
 		catOf = append(catOf, t.Category)
 		dates = append(dates, t.Date.Format(dateLayout))
-		kinds, accounts, notes = append(kinds, kind), append(accounts, t.Account), append(notes, t.Note)
+		kinds, accounts, notes = append(kinds, t.Kind), append(accounts, t.Account), append(notes, t.Note)
+		toAccounts, goals = append(toAccounts, t.ToAccount), append(goals, t.Goal)
 		buckets, amounts = append(buckets, bucket), append(amounts, t.Amount)
-		linked = append(linked, written[bs.Containing(t.Date).Label()])
+		linked, ours = append(linked, inFile && !t.Listed), append(ours, inFile)
 	}
 	if err := importCashewLooks(tx, userID, res.Looks, income, bucketOf); err != nil {
 		return 0, err
@@ -604,18 +655,20 @@ func importCashewTransactions(tx *sqlx.Tx, userID string, res *cashew.Result, wr
 	var added int
 	err := tx.Get(&added, `
 		WITH saved AS (
-			INSERT INTO transactions (user_id, category_id, amount, description, transaction_date, external_id, kind, account, note, bucket, linked, created_at)
+			INSERT INTO transactions (user_id, category_id, amount, description, transaction_date, external_id, kind, account, note, bucket, linked, to_account, goal, created_at)
 			SELECT $1::uuid, (SELECT id FROM categories WHERE user_id = $1::uuid AND LOWER(name) = LOWER(r.cat) LIMIT 1), r.amount, r.name, r.day, r.ext,
-			       r.kind, r.account, r.note, r.bucket, r.linked, clock_timestamp()
-			FROM unnest($2::text[], $3::text[], $4::text[], $5::date[], $6::numeric[], $7::text[], $8::text[], $9::text[], $10::text[], $11::bool[])
-				AS r(ext, name, cat, day, amount, kind, account, note, bucket, linked)
+			       r.kind, r.account, r.note, r.bucket, r.linked, r.to_account, r.goal, clock_timestamp()
+			FROM unnest($2::text[], $3::text[], $4::text[], $5::date[], $6::numeric[], $7::text[], $8::text[], $9::text[], $10::text[], $11::bool[], $12::text[], $13::text[], $14::bool[])
+				AS r(ext, name, cat, day, amount, kind, account, note, bucket, linked, to_account, goal, ours)
+			WHERE r.ours OR NOT EXISTS (SELECT 1 FROM transactions t WHERE t.user_id = $1::uuid AND t.external_id = r.ext)
 			ON CONFLICT (user_id, external_id) WHERE external_id IS NOT NULL DO UPDATE
 			SET amount = EXCLUDED.amount, description = EXCLUDED.description, category_id = EXCLUDED.category_id, transaction_date = EXCLUDED.transaction_date,
-			    kind = EXCLUDED.kind, account = EXCLUDED.account, note = EXCLUDED.note, bucket = EXCLUDED.bucket, linked = true, is_deleted = false
-			WHERE EXCLUDED.linked
+			    kind = EXCLUDED.kind, account = EXCLUDED.account, note = EXCLUDED.note, bucket = EXCLUDED.bucket, linked = EXCLUDED.linked,
+			    to_account = EXCLUDED.to_account, goal = EXCLUDED.goal, is_deleted = false
 			RETURNING (xmax = 0) AS fresh)
 		SELECT COUNT(*) FILTER (WHERE fresh) FROM saved`,
-		userID, pq.Array(ids), pq.Array(names), pq.Array(catOf), pq.Array(dates), pq.Array(amounts), pq.Array(kinds), pq.Array(accounts), pq.Array(notes), pq.Array(buckets), pq.Array(linked))
+		userID, pq.Array(ids), pq.Array(names), pq.Array(catOf), pq.Array(dates), pq.Array(amounts), pq.Array(kinds), pq.Array(accounts), pq.Array(notes), pq.Array(buckets), pq.Array(linked),
+		pq.Array(toAccounts), pq.Array(goals), pq.Array(ours))
 	return added, err
 }
 

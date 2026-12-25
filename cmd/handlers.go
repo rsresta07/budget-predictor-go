@@ -21,20 +21,26 @@ type TransactionResponse struct {
 	Account      string  `json:"account" db:"account"`
 	ToAccount    string  `json:"to_account" db:"to_account"`
 	Note         string  `json:"note" db:"note"`
+	Goal         string  `json:"goal" db:"goal"` // the goal that paid for it, or that an income went to
 	Linked       bool    `json:"linked" db:"linked"`
-	// DayTotal is income minus spending for the whole day, however the list is paged.
+	// DayTotal is income minus spending for the whole day, however the list is paged. Savings are neither.
 	DayTotal float64 `json:"day_total" db:"day_total"`
 }
 
 const transactionColumns = `t.id, t.kind, t.amount, t.description, TO_CHAR(t.transaction_date, 'YYYY-MM-DD') AS transaction_date,
-	COALESCE(c.name, '') AS category_name, t.bucket, t.account, t.to_account, t.note, t.linked`
+	COALESCE(c.name, '') AS category_name, t.bucket, t.account, t.to_account, t.note, t.goal, t.linked`
 
 // TransactionSummary describes the whole filtered list, not just the page shown.
 type TransactionSummary struct {
 	Spent      float64  `json:"spent"`
+	Saved      float64  `json:"saved"` // moved to savings and goals; never part of Spent
 	Income     float64  `json:"income"`
 	Categories []string `json:"categories"` // every category that has transactions, for the filter menu
 }
+
+// entryKind is the kind people see. A Future You entry is stored as an expense, but the money was moved to
+// savings or a goal and not spent, so it is listed and summed as 'saving'. Lent and borrowed are 'loan'.
+const entryKind = `(CASE WHEN t.kind = 'expense' AND t.bucket = '` + futureBucketName + `' THEN 'saving' WHEN t.kind IN ('lent', 'borrowed') THEN 'loan' ELSE t.kind END)`
 
 type CategoryTotal struct {
 	Category string  `json:"category" db:"category"`
@@ -51,7 +57,7 @@ func GetTransactionTotalsHandler(c echo.Context) error {
 	if err := db.DB.Select(&list, `
 		SELECT COALESCE(c.name, 'Uncategorized') AS category, SUM(t.amount) AS total
 		FROM transactions t LEFT JOIN categories c ON t.category_id = c.id
-		WHERE t.user_id = $1 AND t.is_deleted = false AND t.kind = 'expense'
+		WHERE t.user_id = $1 AND t.is_deleted = false AND `+entryKind+` = 'expense'
 		GROUP BY COALESCE(c.name, 'Uncategorized') ORDER BY total DESC LIMIT $2`, userID, maxPageSize); err != nil {
 		return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
 	}
@@ -186,8 +192,8 @@ func DeleteCategoryHandler(c echo.Context) error {
 	return c.JSON(http.StatusOK, map[string]string{"status": "deleted"})
 }
 
-// GetTransactionsHandler lists entries, newest first. Filters: search, category, account, kind, and
-// from/to dates (both included).
+// GetTransactionsHandler lists entries, newest first. Filters: search, category, account, kind (expense,
+// saving, income, transfer or loan), goal (everything that went in or came out of it) and from/to dates (both included).
 func GetTransactionsHandler(c echo.Context) error {
 	userID, ok := uid(c)
 	if !ok {
@@ -202,27 +208,30 @@ func GetTransactionsHandler(c echo.Context) error {
 		FROM transactions t
 		LEFT JOIN categories c ON t.category_id = c.id
 		WHERE t.user_id = $1 AND t.is_deleted = false
-		  AND ($2 = '' OR t.description ILIKE $3 OR t.note ILIKE $3 OR COALESCE(c.name, '') ILIKE $3)
+		  AND ($2 = '' OR t.description ILIKE $3 OR t.note ILIKE $3 OR COALESCE(c.name, '') ILIKE $3
+		       OR t.account ILIKE $3 OR t.to_account ILIKE $3 OR t.goal ILIKE $3)
 		  AND ($4 = '' OR COALESCE(c.name, '') = $4)
 		  AND ($5 = '' OR t.account = $5 OR t.to_account = $5)
-		  AND ($6 = '' OR t.kind = $6)
+		  AND ($6 = '' OR ` + entryKind + ` = $6)
 		  AND ($7 = '' OR t.transaction_date >= NULLIF($7, '')::date)
-		  AND ($8 = '' OR t.transaction_date <= NULLIF($8, '')::date)`
+		  AND ($8 = '' OR t.transaction_date <= NULLIF($8, '')::date)
+		  AND ($9 = '' OR LOWER(t.goal) = LOWER($9) OR (` + entryKind + ` = 'saving' AND LOWER(COALESCE(c.name, '')) = LOWER($9)))`
 	term := searchTerm(c)
 	args := []interface{}{userID, term, likePattern(term), strings.TrimSpace(c.QueryParam("category")),
-		strings.TrimSpace(c.QueryParam("account")), strings.TrimSpace(c.QueryParam("kind")), from, to}
+		strings.TrimSpace(c.QueryParam("account")), strings.TrimSpace(c.QueryParam("kind")), from, to, strings.TrimSpace(c.QueryParam("goal"))}
 
 	var total int
 	summary := TransactionSummary{Categories: []string{}}
-	if err := db.DB.QueryRow(`SELECT COUNT(*), COALESCE(SUM(t.amount) FILTER (WHERE t.kind = 'expense'), 0),
-		COALESCE(SUM(t.amount) FILTER (WHERE t.kind = 'income'), 0) `+base, args...).Scan(&total, &summary.Spent, &summary.Income); err != nil {
+	if err := db.DB.QueryRow(`SELECT COUNT(*), COALESCE(SUM(t.amount) FILTER (WHERE `+entryKind+` = 'expense'), 0),
+		COALESCE(SUM(t.amount) FILTER (WHERE `+entryKind+` = 'saving'), 0),
+		COALESCE(SUM(t.amount) FILTER (WHERE t.kind = 'income'), 0) `+base, args...).Scan(&total, &summary.Spent, &summary.Saved, &summary.Income); err != nil {
 		return fail(c, err)
 	}
 	items := []TransactionResponse{}
 	if err := db.DB.Select(&items, `SELECT `+transactionColumns+`,
-		SUM(CASE t.kind WHEN 'income' THEN t.amount WHEN 'expense' THEN -t.amount ELSE 0 END) OVER (PARTITION BY t.transaction_date) AS day_total `+base+`
+		SUM(CASE `+entryKind+` WHEN 'income' THEN t.amount WHEN 'expense' THEN -t.amount ELSE 0 END) OVER (PARTITION BY t.transaction_date) AS day_total `+base+`
 		ORDER BY t.transaction_date DESC, t.created_at DESC, t.id
-		LIMIT $9 OFFSET $10`, append(args, limit, offset)...); err != nil {
+		LIMIT $10 OFFSET $11`, append(args, limit, offset)...); err != nil {
 		return fail(c, err)
 	}
 	if err := db.DB.Select(&summary.Categories, `SELECT DISTINCT c.name FROM transactions t JOIN categories c ON t.category_id = c.id

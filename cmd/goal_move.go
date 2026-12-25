@@ -24,9 +24,8 @@ type MoveGoalRequest struct {
 
 // MoveGoalMoneyHandler moves money between an account and a savings goal in the current Nepali month.
 //
-// One step changes all three places that hold the figure, so nothing is counted twice:
-// the account balance, the goal's collected amount (with a ledger row), and the month sheet
-// (a Future You row named like the goal). Net worth is unchanged by a move.
+// It is saved as an entry like any other, so the account, the goal and the month sheet change together and
+// the goal's history shows it. Net worth is unchanged by a move.
 func MoveGoalMoneyHandler(c echo.Context) error {
 	userID, ok := uid(c)
 	if !ok {
@@ -102,61 +101,23 @@ func MoveGoalMoneyHandler(c echo.Context) error {
 		return fail(c, err)
 	}
 
-	if req.Direction == "to_goal" {
-		if inAccount > acc.Amount+0.004 {
-			return bad(c, fmt.Sprintf("%s holds only %.2f %s", acc.Account, acc.Amount, normaliseCurrency(acc.Currency)))
-		}
-		if err := moveGoal(tx, userID, goal.Name, month.Start, req.Amount, "transfer"); err != nil {
-			return fail(c, err)
-		}
-		// The deposit appears on the month sheet like any other Future You deposit.
-		res, err := tx.Exec(`UPDATE month_expenses SET amount = amount + $3 WHERE month_id = $1 AND bucket = 'Future You' AND LOWER(category) = LOWER($2)`, month.ID, goal.Name, req.Amount)
-		if err != nil {
-			return fail(c, err)
-		}
-		if n, _ := res.RowsAffected(); n == 0 {
-			if _, err := tx.Exec(`INSERT INTO month_expenses (month_id, category, bucket, amount) VALUES ($1, $2, 'Future You', $3)`, month.ID, goal.Name, req.Amount); err != nil {
-				return fail(c, err)
-			}
-		}
-		if _, err := tx.Exec(`UPDATE month_accounts SET amount = amount - $3 WHERE month_id = $1 AND account = $2`, month.ID, acc.Account, inAccount); err != nil {
-			return fail(c, err)
-		}
-	} else {
+	amount := req.Amount
+	if req.Direction == "to_goal" && inAccount > acc.Amount+0.004 {
+		return bad(c, fmt.Sprintf("%s holds only %.2f %s", acc.Account, acc.Amount, normaliseCurrency(acc.Currency)))
+	}
+	if req.Direction == "to_account" {
 		if req.Amount > goal.Collected+0.004 {
 			return bad(c, fmt.Sprintf("%s holds only %.2f", goal.Name, goal.Collected))
 		}
-		if err := moveGoal(tx, userID, goal.Name, month.Start, -req.Amount, "transfer"); err != nil {
-			return fail(c, err)
-		}
-		// Take it back off this month's deposit first; anything beyond that is money returning, so it is income.
-		var deposited float64
-		if err := tx.Get(&deposited, `SELECT COALESCE(SUM(amount), 0) FROM month_expenses WHERE month_id = $1 AND bucket = 'Future You' AND LOWER(category) = LOWER($2)`, month.ID, goal.Name); err != nil {
-			return fail(c, err)
-		}
-		undo := math.Min(deposited, req.Amount)
-		if undo > 0 {
-			if _, err := tx.Exec(`UPDATE month_expenses SET amount = GREATEST(0, amount - $3) WHERE month_id = $1 AND bucket = 'Future You' AND LOWER(category) = LOWER($2)`, month.ID, goal.Name, undo); err != nil {
-				return fail(c, err)
-			}
-			if _, err := tx.Exec(`DELETE FROM month_expenses WHERE month_id = $1 AND amount < 0.005`, month.ID); err != nil {
-				return fail(c, err)
-			}
-		}
-		if rest := math.Round((req.Amount-undo)*100) / 100; rest > 0.004 {
-			if _, err := tx.Exec(`
-				INSERT INTO month_incomes (month_id, source, amount) VALUES ($1, $2, $3)
-				ON CONFLICT (month_id, source) DO UPDATE SET amount = month_incomes.amount + EXCLUDED.amount`,
-				month.ID, "Withdrawn from "+goal.Name, rest); err != nil {
-				return fail(c, err)
-			}
-			if _, err := tx.Exec(`UPDATE budget_months SET total_net_income = COALESCE((SELECT SUM(amount) FROM month_incomes WHERE month_id = $1), 0) WHERE id = $1`, month.ID); err != nil {
-				return fail(c, err)
-			}
-		}
-		if _, err := tx.Exec(`UPDATE month_accounts SET amount = amount + $3 WHERE month_id = $1 AND account = $2`, month.ID, acc.Account, inAccount); err != nil {
-			return fail(c, err)
-		}
+		amount = -amount // comes out of savings; it is not income
+	}
+	rates, err := entryRates()
+	if err != nil {
+		return fail(c, err)
+	}
+	move := Entry{Kind: "expense", Category: goal.Name, Name: goal.Name, Amount: amount, Date: now.Format(dateLayout), Account: acc.Account, Bucket: futureBucketName}
+	if _, err := saveEntry(tx, userID, actorOf(c, userID), move, rates); err != nil {
+		return entryFail(c, err)
 	}
 
 	var out struct {

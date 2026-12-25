@@ -132,6 +132,12 @@ func InitDB(dataSourceName string) {
 			delta NUMERIC(14,2) NOT NULL,
 			created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
 		)`,
+		`CREATE TABLE IF NOT EXISTS account_prefs (
+			user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+			account TEXT NOT NULL,
+			savings BOOLEAN NOT NULL DEFAULT FALSE
+		)`,
+		`CREATE UNIQUE INDEX IF NOT EXISTS account_prefs_user_account_idx ON account_prefs (user_id, LOWER(account))`,
 		`CREATE INDEX IF NOT EXISTS entry_log_owner_month_idx ON entry_log (owner_id, month_id)`,
 		`CREATE INDEX IF NOT EXISTS spend_tags_user_tag_idx ON spend_tags (user_id, tag)`,
 	} {

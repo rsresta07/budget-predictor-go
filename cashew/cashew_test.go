@@ -26,7 +26,8 @@ func fixture(t *testing.T, inserts ...string) string {
 		`CREATE TABLE categories (category_pk TEXT, name TEXT, income INTEGER, main_category_pk TEXT)`,
 		`CREATE TABLE objectives (objective_pk TEXT, type INTEGER, name TEXT, amount REAL, income INTEGER, archived INTEGER, wallet_fk TEXT)`,
 		`CREATE TABLE transactions (transaction_pk TEXT, name TEXT, note TEXT, amount REAL, category_fk TEXT, sub_category_fk TEXT, wallet_fk TEXT,
-			date_created INTEGER, income INTEGER, paid INTEGER, type INTEGER, period_length INTEGER, reoccurrence INTEGER, objective_fk TEXT)`,
+			date_created INTEGER, income INTEGER, paid INTEGER, type INTEGER, period_length INTEGER, reoccurrence INTEGER, objective_fk TEXT,
+			objective_loan_fk TEXT, paired_transaction_fk TEXT)`,
 		`INSERT INTO wallets VALUES ('b','Bank','npr'),('c','Cash','npr')`,
 		`INSERT INTO categories VALUES ('0','Balance Correction',0,NULL),('1','Dining',0,NULL),('2','Tea',0,'1'),('3','Income',1,NULL),('4','Bills',0,NULL)`,
 	}, inserts...) {
@@ -103,7 +104,7 @@ func TestBuildSeparatesSpendingFromEverythingElse(t *testing.T) {
 	if free != 23850 {
 		t.Fatalf("free money %v, accounts %+v", free, m.Accounts)
 	}
-	if left := m.Start + 30000 - 450 - 5000; math.Abs(left-free) > 0.01 {
+	if left := m.Start + 30000 - 450 - 5000 - m.Lent; m.Lent != 700 || math.Abs(left-free) > 0.01 {
 		t.Fatalf("left %v must equal the money really there %v", left, free)
 	}
 	if r.LentOut != 700 || r.Unpaid != 1 {
@@ -111,6 +112,92 @@ func TestBuildSeparatesSpendingFromEverythingElse(t *testing.T) {
 	}
 	if len(r.Recurring) != 1 || r.Recurring[0].Frequency != "quarterly" || r.Recurring[0].Name != "Bills" {
 		t.Fatalf("recurring: %+v", r.Recurring)
+	}
+}
+
+func TestSuggestsSavingsAccounts(t *testing.T) {
+	now := time.Date(2026, 12, 24, 12, 0, 0, 0, npt) // Poush 2083
+	last := time.Date(2026, 12, 1, 9, 0, 0, 0, npt)  // Mangsir 2083
+	day := time.Date(2026, 12, 20, 9, 0, 0, 0, npt)
+	d, err := Read(fixture(t,
+		`INSERT INTO wallets VALUES ('r','RD','npr')`,
+		add("1", "Pay", 30000, "3", "", "b", last, ""),
+		add("2", "To RD", -2000, "0", "", "b", last, ""),
+		add("3", "From bank", 2000, "0", "", "r", last, ""),
+		add("4", "To RD", -2000, "0", "", "b", day, ""),
+		add("5", "From bank", 2000, "0", "", "r", day, ""),
+		add("6", "Lunch", -500, "1", "", "b", day, ""),
+		add("7", "Cash", -1000, "0", "", "b", day, ""),
+		add("8", "Cash", 1000, "0", "", "c", day, ""), // one deposit is not a habit: Cash stays an account
+	), npt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := d.Build(now)
+	if len(r.SavingsAccounts) != 1 || r.SavingsAccounts[0] != "RD" {
+		t.Fatalf("savings accounts: %v", r.SavingsAccounts)
+	}
+	for _, a := range r.Months[1].Accounts {
+		if want := map[string]float64{"Bank": 24500, "Cash": 1000, "RD": 4000}[a.Name]; a.Amount != want {
+			t.Fatalf("%s holds %v, want %v", a.Name, a.Amount, want)
+		}
+	}
+}
+
+// Goals say where their money came from and is kept, and nothing Cashew holds is lost on the way.
+func TestGoalsLoansAndTransfersArrive(t *testing.T) {
+	now := time.Date(2026, 12, 24, 12, 0, 0, 0, npt)
+	day := time.Date(2026, 12, 20, 9, 0, 0, 0, npt)
+	link := func(id, column, to string) string {
+		return `UPDATE transactions SET ` + column + ` = '` + to + `' WHERE transaction_pk = '` + id + `'`
+	}
+	d, err := Read(fixture(t,
+		`INSERT INTO objectives VALUES ('g',0,'Emergency',9000,1,0,'b'),('l',1,'Bike',5000,1,0,'b')`,
+		add("1", "Pay", 30000, "3", "", "b", day, ""),
+		add("2", "Out", -1000, "0", "", "b", day, ""),
+		add("3", "In", 1000, "0", "", "c", day, "1,NULL,NULL,NULL,'g'"),
+		link("2", "paired_transaction_fk", "3"),
+		add("4", "Saving out", -500, "0", "", "b", day, ""), // the same without a link
+		add("5", "Saving", 500, "0", "", "c", day.Add(time.Hour), "1,NULL,NULL,NULL,'g'"),
+		add("6", "Taxi", -250, "1", "", "c", day, "1,NULL,NULL,NULL,'g'"),
+		add("7", "Ram lent", -300, "1", "", "b", day, "1,3,NULL,NULL,NULL"),
+		add("8", "Sita borrowed", 80, "1", "", "b", day, "0,4,NULL,NULL,NULL"), // settled
+		add("9", "Bike", 5000, "1", "", "b", day, ""), link("9", "objective_loan_fk", "l"),
+		add("10", "Part", -2000, "1", "", "b", day.Add(time.Hour), ""), link("10", "objective_loan_fk", "l"),
+		add("11", "Balancing", 7, "0", "", "b", day, ""),
+	), npt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := d.Build(now)
+	m, g := r.Months[0], r.Goals[0]
+	if g.Collected != 1250 || len(g.Places) != 1 || g.Places[0] != (Row{"Cash", 1250}) || amount(m.Deposits, "Emergency") != 1250 {
+		t.Fatalf("goal %+v deposits %+v", g, m.Deposits)
+	}
+	if amount(m.Expenses, "Dining") != 250 || m.Lent != 300-3000 {
+		t.Fatalf("spent %+v lent %v", m.Expenses, m.Lent)
+	}
+	if m.Start != 7 {
+		t.Fatalf("only the corrected balance is not explained, but the month starts with %v", m.Start)
+	}
+	got := map[string]Transaction{}
+	for _, x := range r.Transactions {
+		got[x.ID] = x
+	}
+	for id, want := range map[string]Transaction{
+		"3":  {Kind: "expense", Saving: true, Account: "Bank", Amount: 1000},
+		"5":  {Kind: "expense", Saving: true, Account: "Bank", Amount: 500},
+		"6":  {Kind: "expense", Account: "Cash", Goal: "Emergency", Amount: 250},
+		"7":  {Kind: "lent", Name: "Ram", Account: "Bank", Amount: 300},
+		"8":  {Kind: "borrowed", Name: "Sita", Account: "Bank", Amount: 80, Listed: true},
+		"9":  {Kind: "borrowed", Name: "Bike", Account: "Bank", Amount: 5000},
+		"10": {Kind: "borrowed", Name: "Bike", Account: "Bank", Amount: -2000},
+		"11": {Kind: "transfer", ToAccount: "Bank", Amount: 7, Listed: true},
+	} {
+		x := got[id]
+		if x.Kind != want.Kind || x.Saving != want.Saving || x.Account != want.Account || x.ToAccount != want.ToAccount || x.Goal != want.Goal || x.Amount != want.Amount || x.Listed != want.Listed || (want.Name != "" && x.Name != want.Name) {
+			t.Errorf("entry %s: got %+v, want %+v", id, x, want)
+		}
 	}
 }
 
@@ -164,6 +251,7 @@ func TestRealBackup(t *testing.T) {
 		for _, x := range append(append([]Row{}, m.Expenses...), m.Deposits...) {
 			left -= x.Amount
 		}
+		left -= m.Lent
 		for _, a := range m.Accounts {
 			free += a.Amount
 		}
@@ -175,8 +263,19 @@ func TestRealBackup(t *testing.T) {
 	last := r.Months[len(r.Months)-1]
 	t.Logf("accounts %+v\ngoals %d recurring %+v limits %d budget %v lent %v transfers %d unpaid %d", last.Accounts, len(r.Goals), r.Recurring, len(r.Limits), r.Budget, r.LentOut, r.Transfers, r.Unpaid)
 	for _, g := range r.Goals {
-		t.Logf("goal %s %.2f / %.0f", g.Name, g.Collected, g.Target)
+		from := map[string]float64{}
+		for _, x := range r.Transactions {
+			if x.Saving && x.Category == g.Name && x.Amount > 0 {
+				from[x.Account] += x.Amount
+			}
+		}
+		t.Logf("goal %s %.2f / %.0f, kept in %v, from %v", g.Name, g.Collected, g.Target, g.Places, from)
 	}
+	kinds := map[string]int{}
+	for _, x := range r.Transactions {
+		kinds[x.Kind+map[bool]string{true: " (listed)"}[x.Listed]]++
+	}
+	t.Logf("%d entries: %v", len(r.Transactions), kinds)
 }
 
 func sum(rs []Row) (s float64) {

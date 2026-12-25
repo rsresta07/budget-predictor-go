@@ -22,7 +22,9 @@ type exportMonth struct {
 	FundPct         float64 `json:"goal_fundamentals_pct" db:"goal_fundamentals_pct"`
 	FunPct          float64 `json:"goal_fun_pct" db:"goal_fun_pct"`
 	FuturePct       float64 `json:"goal_future_pct" db:"goal_future_pct"`
-	Incomes         []struct {
+	// Lent is already taken off StartingBalance, so a reader that does not know loans still ends the month right.
+	Lent    float64 `json:"lent,omitempty" db:"lent"`
+	Incomes []struct {
 		Source string  `json:"source" db:"source"`
 		Amount float64 `json:"amount" db:"amount"`
 	} `json:"incomes"`
@@ -67,6 +69,8 @@ type backupDoc struct {
 	ExportedAt   string                `json:"exported_at"`
 	Months       []exportMonth         `json:"months"`
 	Transactions []TransactionResponse `json:"transactions"`
+	// Loans are the lent and borrowed entries, apart because older versions refuse those kinds.
+	Loans        []TransactionResponse `json:"loans"`
 	Categories   []CategoryLook        `json:"categories"`
 	Savings      []exportSaving        `json:"savings"`
 	Recurring    []RecurringItem       `json:"recurring"`
@@ -74,6 +78,14 @@ type backupDoc struct {
 	Tags         []TagEntry            `json:"tags"`
 	Debts        []Debt                `json:"debts"`
 	Planned      []exportPlanned       `json:"planned"`
+	AccountPrefs []accountPref         `json:"account_prefs"`
+	GoalPlaces   []exportPlace         `json:"goal_places"`
+}
+
+type exportPlace struct {
+	Goal    string  `json:"goal" db:"goal"`
+	Account string  `json:"account" db:"account"`
+	Amount  float64 `json:"amount" db:"amount"` // NPR
 }
 
 // collectBackup gathers everything a user owns into the backup document.
@@ -81,7 +93,7 @@ func collectBackup(userID string) (backupDoc, error) {
 	var months []exportMonth
 	if err := db.DB.Select(&months, `
 		SELECT id, name, TO_CHAR(start_date, 'YYYY-MM-DD') AS start_date, TO_CHAR(end_date, 'YYYY-MM-DD') AS end_date,
-		       starting_balance, total_net_income, budget, goal_fundamentals_pct, goal_fun_pct, goal_future_pct
+		       starting_balance - lent AS starting_balance, total_net_income, budget, goal_fundamentals_pct, goal_fun_pct, goal_future_pct, lent
 		FROM budget_months WHERE user_id = $1 ORDER BY budget_months.start_date`, userID); err != nil {
 		return backupDoc{}, err
 	}
@@ -132,17 +144,31 @@ func collectBackup(userID string) (backupDoc, error) {
 		FROM planned_costs p LEFT JOIN transactions t ON t.id = p.entry_id AND t.is_deleted = false WHERE p.user_id = $1 ORDER BY p.month_start, p.created_at`, userID); err != nil {
 		return backupDoc{}, err
 	}
+	prefs, err := accountPrefs(db.DB, userID)
+	if err != nil {
+		return backupDoc{}, err
+	}
 	looks, err := categoryLooks(userID)
 	if err != nil {
 		return backupDoc{}, err
 	}
 
+	places := []exportPlace{}
+	if err := db.DB.Select(&places, `SELECT goal, account, amount FROM goal_places WHERE user_id = $1 ORDER BY goal, account`, userID); err != nil {
+		return backupDoc{}, err
+	}
+	entries, loans := []TransactionResponse{}, []TransactionResponse{}
+	for _, t := range txns {
+		if t.Kind == "lent" || t.Kind == "borrowed" {
+			loans = append(loans, t)
+		} else {
+			entries = append(entries, t)
+		}
+	}
+
 	// Empty lists export as [] rather than null.
 	if months == nil {
 		months = []exportMonth{}
-	}
-	if txns == nil {
-		txns = []TransactionResponse{}
 	}
 	if savings == nil {
 		savings = []exportSaving{}
@@ -162,8 +188,8 @@ func collectBackup(userID string) (backupDoc, error) {
 
 	return backupDoc{
 		ExportedAt: time.Now().UTC().Format(time.RFC3339),
-		Months:     months, Transactions: txns, Categories: looks, Savings: savings,
-		Recurring: recurring, Allowances: allowances, Tags: tags, Debts: debts, Planned: planned,
+		Months:     months, Transactions: entries, Loans: loans, Categories: looks, Savings: savings,
+		Recurring: recurring, Allowances: allowances, Tags: tags, Debts: debts, Planned: planned, AccountPrefs: prefs, GoalPlaces: places,
 	}, nil
 }
 
@@ -185,7 +211,7 @@ func ExportHandler(c echo.Context) error {
 	if err != nil {
 		return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
 	}
-	months, txns, tags := doc.Months, doc.Transactions, doc.Tags
+	months, txns, tags := doc.Months, append(doc.Transactions, doc.Loans...), doc.Tags
 
 	stamp := time.Now().Format("2006-01-02")
 	c.Response().Header().Set("Cache-Control", "no-store")

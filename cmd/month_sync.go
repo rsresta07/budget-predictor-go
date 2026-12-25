@@ -75,11 +75,11 @@ func normalizeLegacyMonths(userID string) error {
 	return nil
 }
 
-// closingBalance is what is left of a month: opening balance + income - expenses.
+// closingBalance is what is left of a month: opening balance + income - expenses - money lent.
 func closingBalance(q sqlx.Queryer, monthID string) (float64, error) {
 	var closing float64
 	err := sqlx.Get(q, &closing, `
-		SELECT bm.starting_balance + bm.total_net_income
+		SELECT bm.starting_balance + bm.total_net_income - bm.lent
 		       - COALESCE((SELECT SUM(amount) FROM month_expenses WHERE month_id = bm.id), 0)
 		FROM budget_months bm WHERE bm.id = $1`, monthID)
 	return closing, err

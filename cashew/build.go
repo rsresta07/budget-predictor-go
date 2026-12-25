@@ -3,6 +3,8 @@ package cashew
 import (
 	"budget-predictor/bs"
 	"math"
+	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -28,18 +30,21 @@ type Month struct {
 	Start    float64 // money free at the start, see Build
 	Incomes  []Row
 	Expenses []Row // by category; the caller decides which bucket each belongs to
-	Deposits []Row // net money set aside per savings goal
+	Deposits []Row // net money set aside per savings goal; below 0 more came out than went in
 	Accounts []Account
 	Budget   float64 // 0 when the Cashew budget did not exist yet
+	Lent     float64 // lent minus borrowed and still open
 }
 
 type Transaction struct {
-	ID, Name, Category string
-	Account, Note      string
-	Income             bool
-	Saving             bool    // money set aside for a goal: one entry per goal and month
-	Amount             float64 // negative on an expense means money back
-	Date               time.Time
+	ID, Name, Category       string
+	Kind                     string // expense, income, transfer, lent or borrowed
+	Account, ToAccount, Note string
+	Goal                     string  // the goal that paid for it, or that an income went to
+	Saving                   bool    // money moved into a goal; below 0 it came out
+	Listed                   bool    // changes no total: a settled loan or a corrected balance
+	Amount                   float64 // negative on an expense means money back
+	Date                     time.Time
 }
 
 // Look is a category's appearance.
@@ -54,6 +59,7 @@ type Goal struct {
 	Collected float64
 	End       time.Time
 	Moves     map[bs.Month]float64 // change per month; adds up to Collected
+	Places    []Row                // NPR of it in each account
 }
 
 type Recurring struct {
@@ -69,10 +75,12 @@ type Result struct {
 	Transactions []Transaction
 	Looks        []Look
 	Goals        []Goal
-	Recurring    []Recurring
-	Limits       []Row
-	Budget       float64
-	First, Last  time.Time
+	// SavingsAccounts look used only for saving.
+	SavingsAccounts []string
+	Recurring       []Recurring
+	Limits          []Row
+	Budget          float64
+	First, Last     time.Time
 	// What was left out of spending, so the person can be told.
 	Transfers      int
 	Unpaid         int
@@ -103,10 +111,15 @@ func cents(v float64) float64 {
 	return v
 }
 
+// rows are the amounts above 0, largest first.
 func rows(m map[string]float64) []Row {
+	return slices.DeleteFunc(signedRows(m), func(r Row) bool { return r.Amount <= 0 })
+}
+
+func signedRows(m map[string]float64) []Row {
 	out := make([]Row, 0, len(m))
 	for k, v := range m {
-		if v = cents(v); v > 0 {
+		if v = cents(v); v != 0 {
 			out = append(out, Row{k, v})
 		}
 	}
@@ -200,15 +213,63 @@ func (d *Data) currencyOf(walletID string) string {
 	return home
 }
 
+// savingsWallets finds accounts used only to put money aside, such as a recurring deposit: nothing was
+// ever bought from them, money went in at least twice and more often than out, and at most a tenth of
+// it was income (interest). Money tied to a goal says nothing about the account, so it is not looked at.
+func (d *Data) savingsWallets(now time.Time, savings map[string]*Goal) map[string]bool {
+	type use struct {
+		in, out       int
+		total, earned float64
+		spent         bool
+	}
+	uses := map[string]*use{}
+	current := bs.Containing(now)
+	for _, t := range d.txns {
+		if !t.Paid || t.Date.IsZero() || savings[t.Goal] != nil || current.Before(bs.Containing(t.Date)) {
+			continue
+		}
+		u := uses[t.Wallet]
+		if u == nil {
+			u = &use{}
+			uses[t.Wallet] = u
+		}
+		if t.Amount > 0 {
+			u.in++
+			u.total += t.Amount
+		} else if t.Amount < 0 {
+			u.out++
+		}
+		switch {
+		case t.Category == correctionCategory:
+		case t.Amount > 0 && d.categories[t.Category].Income:
+			u.earned += t.Amount
+		default:
+			u.spent = true
+		}
+	}
+	out := map[string]bool{}
+	for w, u := range uses {
+		if !u.spent && u.in >= 2 && u.in > u.out && u.earned <= u.total/10 {
+			out[w] = true
+		}
+	}
+	return out
+}
+
 // Build turns the transaction list into Nepali months.
 //
 //   - Spending and income are ordinary paid transactions. Transfers and balance corrections are neither.
-//   - Money lent or borrowed is not spending: once settled it cancels out, until then it only shows in
-//     the account balance.
+//   - Money lent or borrowed is not spending: an open loan is its own line, a settled one cancels out and
+//     is only listed.
+//   - What a goal paid for is spending, and the same amount comes out of the goal.
 //   - Money in a savings goal still sits in a bank account in Cashew, while this app counts goals
 //     separately from accounts. Goal money is therefore taken out of the account balances.
+//   - An account that looks used only for saving (see savingsWallets) keeps its balance and is suggested
+//     as a savings account; the person decides.
 //   - A month's start is worked back from its real closing balance, so "left" always equals the money
 //     really there; Cashew's balance corrections end up in the start instead of in income.
+//
+// Everything in Cashew ends up in Transactions; what changes no total is only Listed.
 func (d *Data) Build(now time.Time) Result {
 	var res Result
 	rules, ruleName := d.rules(now)
@@ -228,31 +289,90 @@ func (d *Data) Build(now time.Time) Result {
 		goalOrder = append(goalOrder, g.ID)
 	}
 
+	saving := d.savingsWallets(now, savings)
+	for _, w := range d.wallets {
+		if name := clean(w.Name); name != "" && saving[w.ID] {
+			res.SavingsAccounts = append(res.SavingsAccounts, name)
+		}
+	}
+
 	type acc struct {
 		income, spend, refunds map[string]float64
 		wallet                 map[string]float64            // change per wallet, wallet currency
 		goalWallet             map[string]map[string]float64 // goal -> wallet -> change, wallet currency
+		lent                   float64
 	}
 	byMonth := map[bs.Month]*acc{}
 	noRate := map[string]bool{}
 	looked := map[string]bool{}
 	current := bs.Containing(now)
 
-	record := func(t txn, category string, income bool, amount float64) {
-		name := clean(t.Name)
-		if name == "" {
-			name = category
+	look := func(l Look) {
+		if !looked[l.Name] {
+			looked[l.Name] = true
+			res.Looks = append(res.Looks, l)
 		}
-		if amount = cents(amount); amount == 0 {
+	}
+	list := func(t txn, x Transaction) {
+		if x.Amount = cents(x.Amount); x.Amount == 0 {
 			return
 		}
-		res.Transactions = append(res.Transactions, Transaction{ID: t.ID, Name: name, Category: category, Account: d.walletName(t.Wallet),
-			Note: strings.TrimSpace(t.Note), Income: income, Amount: amount, Date: t.Date})
-		if !looked[category] {
-			looked[category] = true
-			icon, color := d.look(t)
-			res.Looks = append(res.Looks, Look{Name: category, Icon: icon, Color: color})
+		x.ID, x.Date, x.Note = t.ID, t.Date, strings.TrimSpace(t.Note)
+		res.Transactions = append(res.Transactions, x)
+	}
+	goalName := func(t txn) string {
+		if g := savings[t.Goal]; g != nil {
+			return g.Name
 		}
+		return ""
+	}
+	record := func(t txn, category, kind string, amount float64) {
+		if cents(amount) == 0 {
+			return
+		}
+		list(t, Transaction{Kind: kind, Name: nameOr(t.Name, category), Category: category, Account: d.walletName(t.Wallet), Goal: goalName(t), Amount: amount})
+		icon, color := d.look(t)
+		look(Look{Name: category, Icon: icon, Color: color})
+	}
+	long := d.longLoans()
+	recordLoan := func(t txn, npr float64) {
+		x := Transaction{Kind: "borrowed", Name: nameOr(loanWord.ReplaceAllString(clean(t.Name), ""), d.categoryName(t)), Account: d.walletName(t.Wallet), Goal: goalName(t), Listed: !t.Paid, Amount: npr}
+		lent := t.Type == typeLent
+		if l, ok := long[t.Loan]; ok {
+			lent, x.Name = l.lent, l.person
+		}
+		if lent {
+			x.Kind, x.Amount = "lent", -npr
+		}
+		list(t, x)
+	}
+	partner := d.transfers()
+	// recordMove lists transfers and corrected balances.
+	recordMove := func(t txn, npr float64) {
+		other, paired := partner[t.ID]
+		if g := savings[t.Goal]; g != nil {
+			// Into the goal from the account at the other end, or out of it to there.
+			x := Transaction{Kind: "expense", Saving: true, Name: nameOr(t.Name, g.Name), Category: g.Name, Amount: npr}
+			if paired && savings[other.Goal] == nil {
+				x.Account = d.walletName(other.Wallet)
+			}
+			list(t, x)
+			look(Look{Name: g.Name, Icon: "🎯", Saving: true})
+			return
+		}
+		if paired {
+			if npr < 0 && savings[other.Goal] == nil {
+				list(t, Transaction{Kind: "transfer", Name: "Transfer", Account: d.walletName(t.Wallet), ToAccount: d.walletName(other.Wallet), Amount: -t.Amount})
+			}
+			return
+		}
+		x := Transaction{Kind: "transfer", Name: nameOr(t.Name, "Balance corrected"), Listed: true, Amount: math.Abs(npr)}
+		if npr > 0 {
+			x.ToAccount = d.walletName(t.Wallet)
+		} else {
+			x.Account = d.walletName(t.Wallet)
+		}
+		list(t, x)
 	}
 
 	for _, t := range d.txns {
@@ -263,8 +383,10 @@ func (d *Data) Build(now time.Time) Result {
 		if !t.Paid || t.Date.IsZero() {
 			if !loan {
 				res.Unpaid++
+			} else if fx, ok := d.rate(d.currencyOf(t.Wallet)); ok && !t.Date.IsZero() && !t.Date.After(now) {
+				recordLoan(t, t.Amount*fx) // "not paid" means settled: money out and back cancels
 			}
-			continue // for a loan, "not paid" means settled: money out and back cancels
+			continue
 		}
 		m := bs.Containing(t.Date)
 		if current.Before(m) {
@@ -279,7 +401,7 @@ func (d *Data) Build(now time.Time) Result {
 		}
 		a := byMonth[m]
 		if a == nil {
-			a = &acc{map[string]float64{}, map[string]float64{}, map[string]float64{}, map[string]float64{}, map[string]map[string]float64{}}
+			a = &acc{map[string]float64{}, map[string]float64{}, map[string]float64{}, map[string]float64{}, map[string]map[string]float64{}, 0}
 			byMonth[m] = a
 		}
 		if res.First.IsZero() || t.Date.Before(res.First) {
@@ -303,6 +425,8 @@ func (d *Data) Build(now time.Time) Result {
 			if !loan {
 				res.Loans++
 			}
+			a.lent -= npr
+			recordLoan(t, npr)
 			if npr < 0 {
 				res.LentOut -= npr
 			} else {
@@ -311,6 +435,7 @@ func (d *Data) Build(now time.Time) Result {
 			continue
 		case t.Category == correctionCategory:
 			res.Transfers++
+			recordMove(t, npr)
 			continue
 		}
 
@@ -321,13 +446,13 @@ func (d *Data) Build(now time.Time) Result {
 		switch {
 		case !t.Income || npr < 0:
 			a.spend[catName] += -npr
-			record(t, catName, false, -npr)
+			record(t, catName, "expense", -npr)
 		case d.categories[t.Category].Income:
 			a.income[catName] += npr
-			record(t, catName, true, npr)
+			record(t, catName, "income", npr)
 		default:
 			a.refunds[catName] += npr // money back in a spending category
-			record(t, catName, false, -npr)
+			record(t, catName, "expense", -npr)
 		}
 	}
 	for c := range noRate {
@@ -377,20 +502,10 @@ func (d *Data) Build(now time.Time) Result {
 			out.Incomes, out.Expenses = rows(a.income), rows(a.spend)
 			deposits := map[string]float64{}
 			for id := range a.goalWallet {
-				if g := savings[id]; g.Moves[m] > 0 {
-					deposits[g.Name] += g.Moves[m]
-					_, day := m.Range()
-					if now.Before(day) {
-						day = now
-					}
-					res.Transactions = append(res.Transactions, Transaction{ID: "goal:" + id + ":" + m.Label(), Name: g.Name, Category: g.Name, Saving: true, Amount: cents(g.Moves[m]), Date: day})
-					if !looked[g.Name] {
-						looked[g.Name] = true
-						res.Looks = append(res.Looks, Look{Name: g.Name, Icon: "🎯", Saving: true})
-					}
-				}
+				deposits[savings[id].Name] += savings[id].Moves[m]
 			}
-			out.Deposits = rows(deposits)
+			out.Deposits = signedRows(deposits)
+			out.Lent = cents(a.lent)
 		}
 		for _, r := range out.Incomes {
 			in += r.Amount
@@ -402,8 +517,12 @@ func (d *Data) Build(now time.Time) Result {
 			saved += r.Amount
 		}
 		var free float64
-		out.Accounts, free = d.freeAccounts(balance, goalBalance)
-		out.Start = cents(free - in + spent + saved)
+		var taken map[string]map[string]float64
+		out.Accounts, taken, free = d.freeAccounts(balance, goalBalance)
+		out.Start = cents(free - in + spent + saved + out.Lent)
+		for id, g := range savings {
+			g.Places = rows(taken[id])
+		}
 		if budget != nil {
 			if _, end := m.Range(); !end.Before(budget.Start) {
 				out.Budget = cents(budget.Amount)
@@ -420,9 +539,95 @@ func (d *Data) Build(now time.Time) Result {
 	return res
 }
 
+type longLoan struct {
+	person string
+	lent   bool
+}
+
+// longLoans are loans paid back in parts, by id. The first payment says which way the money went.
+func (d *Data) longLoans() map[string]longLoan {
+	out := map[string]longLoan{}
+	first := map[string]time.Time{}
+	for _, t := range d.txns {
+		if at, seen := first[t.Loan]; t.Loan == "" || t.Amount == 0 || (seen && !t.Date.Before(at)) {
+			continue
+		}
+		first[t.Loan] = t.Date
+		for _, g := range d.goals {
+			if g.ID == t.Loan {
+				out[t.Loan] = longLoan{nameOr(g.Name, "Loan"), t.Amount < 0}
+			}
+		}
+	}
+	return out
+}
+
+var loanWord = regexp.MustCompile(`(?i)\s+(lent|lend|loan|borrow|borrowed)$`)
+
+func nameOr(name, fallback string) string {
+	if name = clean(name); name != "" {
+		return name
+	}
+	return fallback
+}
+
+// looseGap is the longest time between the two halves of a transfer that Cashew did not link.
+const looseGap = 12 * time.Hour
+
+// transfers finds the other half of each transfer. Cashew stores one as two corrections, and only the one
+// that takes the money out names the other. Some were typed as two corrections without any link; those are
+// matched when the same amount left one account and reached another within hours.
+func (d *Data) transfers() map[string]txn {
+	byID := make(map[string]txn, len(d.txns))
+	for _, t := range d.txns {
+		byID[t.ID] = t
+	}
+	partner := map[string]txn{}
+	var out, in []txn
+	for _, t := range d.txns {
+		if other, ok := byID[t.Pair]; ok && t.Pair != "" && t.Paid && other.Paid && t.Category == correctionCategory && other.Category == correctionCategory {
+			partner[t.ID], partner[other.ID] = other, t
+		}
+	}
+	for _, t := range d.txns {
+		if _, linked := partner[t.ID]; linked || t.Category != correctionCategory || !t.Paid || t.Date.IsZero() {
+			continue
+		}
+		if t.Amount < 0 {
+			out = append(out, t)
+		} else if t.Amount > 0 {
+			in = append(in, t)
+		}
+	}
+	type match struct {
+		out, in txn
+		gap     time.Duration
+	}
+	var matches []match
+	for _, o := range out {
+		for _, i := range in {
+			gap := i.Date.Sub(o.Date).Abs()
+			if gap <= looseGap && i.Wallet != o.Wallet && math.Abs(i.Amount+o.Amount) < 0.005 && d.currencyOf(i.Wallet) == d.currencyOf(o.Wallet) {
+				matches = append(matches, match{o, i, gap})
+			}
+		}
+	}
+	sort.SliceStable(matches, func(a, b int) bool {
+		return matches[a].gap < matches[b].gap || (matches[a].gap == matches[b].gap && matches[a].out.ID < matches[b].out.ID)
+	})
+	for _, m := range matches {
+		_, usedOut := partner[m.out.ID]
+		_, usedIn := partner[m.in.ID]
+		if !usedOut && !usedIn {
+			partner[m.out.ID], partner[m.in.ID] = m.in, m.out
+		}
+	}
+	return partner
+}
+
 // freeAccounts takes each goal's money out of the account holding most of it, then the next, never
-// pushing an account below zero.
-func (d *Data) freeAccounts(balance map[string]float64, goals map[string]map[string]float64) ([]Account, float64) {
+// pushing an account below zero. The second result is the NPR taken per goal and account name.
+func (d *Data) freeAccounts(balance map[string]float64, goals map[string]map[string]float64) ([]Account, map[string]map[string]float64, float64) {
 	left := make(map[string]float64, len(balance))
 	for w, v := range balance {
 		left[w] = v
@@ -432,7 +637,9 @@ func (d *Data) freeAccounts(balance map[string]float64, goals map[string]map[str
 		ids = append(ids, id)
 	}
 	sort.Strings(ids)
+	taken := map[string]map[string]float64{}
 	for _, id := range ids {
+		taken[id] = map[string]float64{}
 		var need float64 // NPR
 		order := make([]string, 0, len(left))
 		for w := range left {
@@ -457,6 +664,7 @@ func (d *Data) freeAccounts(balance map[string]float64, goals map[string]map[str
 			take := math.Min(need, left[w]*fx)
 			left[w] -= take / fx
 			need -= take
+			taken[id][d.walletName(w)] += take
 		}
 	}
 	var total float64
@@ -484,7 +692,7 @@ func (d *Data) freeAccounts(balance map[string]float64, goals map[string]map[str
 		seen[strings.ToLower(name)] = len(out)
 		out = append(out, Account{Name: name, Amount: amount, Currency: cur})
 	}
-	return out, total
+	return out, taken, total
 }
 
 // monthlyBudget is the largest budget that repeats every month, in NPR.

@@ -68,6 +68,7 @@ func ProjectMonth(m MonthlySheet, usual BudgetPrediction, days, daysLeft int, fu
 			expected[key{strings.ToLower(p.Category), p.Bucket}] = p
 		}
 	}
+	o.Saved = m.SetAside
 	for _, e := range m.Expenses {
 		if e.Bucket == futureBucket {
 			o.Saved += e.Amount
@@ -126,7 +127,7 @@ func ProjectMonth(m MonthlySheet, usual BudgetPrediction, days, daysLeft int, fu
 	pool := m.StartingBalance + m.TotalNetIncome
 	left := pool - o.Spent - o.Saved
 	o.ProjectedLeft = pool - o.Saved - o.Projected
-	o.KeptBack = math.Max(0, math.Max(0, pool)*futurePct/100-o.Saved)
+	o.KeptBack = math.Max(0, math.Max(0, pool)*futurePct/100-math.Max(0, o.Saved)) // money taken out of savings is not owed back this month
 	o.SafeToSpend = left - o.KeptBack - o.Planned
 	o.Limit = pool - o.Saved
 	if usual.IncomeSteady {
