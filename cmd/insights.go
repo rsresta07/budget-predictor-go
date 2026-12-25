@@ -45,25 +45,14 @@ type AllowanceSummary struct {
 	NearCount int `json:"near_count"` // at 80% or more but not over
 }
 
-// GetAllowancesHandler lists category limits for the current month, one page at a time.
-// Query: page, limit (max 20), search (category). Spend and carry are worked out for the whole
-// list first (they chain across months), then the page is cut.
-func GetAllowancesHandler(c echo.Context) error {
-	userID, _ := c.Get("user_id").(string)
-	if userID == "" {
-		return c.JSON(http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
-	}
-	now := time.Now()
-	if err := EnsureCurrentMonths(userID, now); err != nil {
-		return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
-	}
+// loadAllowances returns every limit with what is spent and left this month.
+func loadAllowances(userID string, now time.Time) ([]Allowance, error) {
 	list := []Allowance{}
 	if err := db.DB.Select(&list, `SELECT category, amount, rollover, created_at FROM category_allowances WHERE user_id = $1 ORDER BY category`, userID); err != nil {
-		return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return nil, err
 	}
-	page, limit, _ := pageArgs(c, defaultPageSize)
 	if len(list) == 0 {
-		return c.JSON(http.StatusOK, makePage(list, 0, page, limit, AllowanceSummary{}))
+		return list, nil
 	}
 
 	var months []struct {
@@ -71,7 +60,7 @@ func GetAllowancesHandler(c echo.Context) error {
 		Start time.Time `db:"start_date"`
 	}
 	if err := db.DB.Select(&months, `SELECT id, start_date FROM budget_months WHERE user_id = $1 AND start_date <= $2 ORDER BY start_date`, userID, now.Format(dateLayout)); err != nil {
-		return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return nil, err
 	}
 	var spentRows []struct {
 		MonthID  string  `db:"month_id"`
@@ -82,7 +71,7 @@ func GetAllowancesHandler(c echo.Context) error {
 		SELECT e.month_id, LOWER(e.category) AS cat, SUM(e.amount) AS total
 		FROM month_expenses e JOIN budget_months m ON m.id = e.month_id
 		WHERE m.user_id = $1 GROUP BY e.month_id, LOWER(e.category)`, userID); err != nil {
-		return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return nil, err
 	}
 	spent := map[string]map[string]float64{} // monthID -> category -> total
 	for _, r := range spentRows {
@@ -111,6 +100,26 @@ func GetAllowancesHandler(c echo.Context) error {
 		a.Available = a.Amount + a.CarryIn
 		a.Remaining = a.Available - a.Spent
 	}
+	return list, nil
+}
+
+// GetAllowancesHandler lists category limits for the current month, one page at a time.
+// Query: page, limit (max 20), search (category). Spend and carry are worked out for the whole
+// list first (they chain across months), then the page is cut.
+func GetAllowancesHandler(c echo.Context) error {
+	userID, _ := c.Get("user_id").(string)
+	if userID == "" {
+		return c.JSON(http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+	}
+	now := time.Now()
+	if err := EnsureCurrentMonths(userID, now); err != nil {
+		return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
+	}
+	list, err := loadAllowances(userID, now)
+	if err != nil {
+		return fail(c, err)
+	}
+	page, limit, _ := pageArgs(c, defaultPageSize)
 
 	var summary AllowanceSummary
 	for _, a := range list {
@@ -272,7 +281,17 @@ func GetInsightsHandler(c echo.Context) error {
 	if err := EnsureCurrentMonths(userID, now); err != nil {
 		return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
 	}
+	resp, err := loadInsights(userID, now)
+	if err != nil {
+		return fail(c, err)
+	}
+	return c.JSON(http.StatusOK, resp)
+}
+
+// loadInsights compares the current month with the finished ones before it.
+func loadInsights(userID string, now time.Time) (InsightsResponse, error) {
 	label := bs.Containing(now).Label()
+	resp := InsightsResponse{Month: label, Anomalies: []Anomaly{}}
 
 	var months []struct {
 		ID    string    `db:"id"`
@@ -281,11 +300,10 @@ func GetInsightsHandler(c echo.Context) error {
 		End   time.Time `db:"end_date"`
 	}
 	if err := db.DB.Select(&months, `SELECT id, name, start_date, end_date FROM budget_months WHERE user_id = $1 AND start_date <= $2 ORDER BY start_date DESC LIMIT 5`, userID, now.Format(dateLayout)); err != nil {
-		return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return resp, err
 	}
-	resp := InsightsResponse{Month: label, Anomalies: []Anomaly{}}
 	if len(months) == 0 || months[0].Name != label {
-		return c.JSON(http.StatusOK, resp)
+		return resp, nil
 	}
 
 	load := func(id string) (map[string]catSpend, float64, error) {
@@ -310,14 +328,14 @@ func GetInsightsHandler(c echo.Context) error {
 
 	current, curTotal, err := load(months[0].ID)
 	if err != nil {
-		return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return resp, err
 	}
 	var history []map[string]catSpend
 	var totals []float64
 	for _, m := range months[1:] {
 		cs, total, err := load(m.ID)
 		if err != nil {
-			return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return resp, err
 		}
 		if total > 0 && len(history) < 3 {
 			history = append(history, cs)
@@ -328,5 +346,5 @@ func GetInsightsHandler(c echo.Context) error {
 	resp.Anomalies = detectAnomalies(current, history)
 	total, left := periodInfo(months[0].Start, months[0].End, now)
 	resp.Pace = projectPace(curTotal, total-left+1, total, totals)
-	return c.JSON(http.StatusOK, resp)
+	return resp, nil
 }
