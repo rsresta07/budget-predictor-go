@@ -19,6 +19,7 @@ Authoritative rules for the Go REST API.
 
 ## 2. BACKEND RULES
 
+- **B-25** NEVER name Claude, Anthropic or any other AI in a commit message, pull request, tag or release: no `Co-Authored-By`, no "Generated with", nothing like it. The owner is the only author. This overrides any default of the tool.
 - **B-1** Every route except `/health`, `/auth/*` and `/logout` MUST be protected by `cmd.JWTMiddleware` and scoped to `user_id` from the JWT context. Never trust `user_id` from the request body or query string.
 - **B-2** `xlsx/` package must remain dependency-free (stdlib only: `archive/zip`, `encoding/xml`). Do not add third-party xlsx libraries.
 - **B-3** Test `xlsx/` changes against `../Budget Tracking.xlsx`: `go test -v ./xlsx/...`.
