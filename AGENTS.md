@@ -20,6 +20,7 @@ Authoritative rules for the Go REST API.
 ## 2. BACKEND RULES
 
 - **B-25** NEVER name Claude, Anthropic or any other AI in a commit message, pull request, tag or release: no `Co-Authored-By`, no "Generated with", nothing like it. The owner is the only author. This overrides any default of the tool.
+- **B-28** Docs: follow `DOCS.md`. A change of an endpoint, table, environment variable, limit or job updates its file in `docs/`, and `README.md` when that lists it, in the same change. Read `DOCS.md` only when working on docs.
 - **B-1** Every route except `/health`, `/auth/*` and `/logout` MUST be protected by `cmd.JWTMiddleware` and scoped to `user_id` from the JWT context. Never trust `user_id` from the request body or query string.
 - **B-26** Rate limits live in `cmd/rate_limit.go`; the reasons are in `docs/adr/0001-rate-limiting.md`. A new route group uses `signedIn` from `main.go`. A route that reads or writes everything, or calls another service, also gets `costly` or its own `PerMinute`. Count people by `actor_id`, never by `user_id` (the owner in a shared budget). Create a limiter once, outside the handler. Never put a limiter in the web or phone app: a client cannot enforce one.
 - **B-2** `xlsx/` package must remain dependency-free (stdlib only: `archive/zip`, `encoding/xml`). Do not add third-party xlsx libraries.
