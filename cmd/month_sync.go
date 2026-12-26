@@ -1,10 +1,10 @@
 package cmd
 
 import (
-	"budget-predictor/bs"
-	"budget-predictor/db"
 	"database/sql"
 	"errors"
+	"masanta-api/bs"
+	"masanta-api/db"
 	"strings"
 	"time"
 

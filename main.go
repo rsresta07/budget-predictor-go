@@ -1,11 +1,11 @@
 package main
 
 import (
-	"budget-predictor/cmd"
-	"budget-predictor/db"
-	"budget-predictor/nlp"
 	"context"
 	"log"
+	"masanta-api/cmd"
+	"masanta-api/db"
+	"masanta-api/nlp"
 	"net/http"
 	"os"
 	"strconv"
@@ -15,7 +15,6 @@ import (
 
 	"github.com/labstack/echo/v4"
 	"github.com/labstack/echo/v4/middleware"
-	"golang.org/x/time/rate"
 )
 
 func main() {
@@ -67,85 +66,81 @@ func main() {
 		AllowCredentials: true,
 	}))
 
+	// Signed-in routes: who it is, then how much that person may ask for.
+	signedIn := []echo.MiddlewareFunc{cmd.JWTMiddleware}
 	if perSecond := rateLimit(); perSecond > 0 {
-		// One page asks for several things at once, so short bursts are allowed.
-		store := middleware.NewRateLimiterMemoryStoreWithConfig(middleware.RateLimiterMemoryStoreConfig{
-			Rate: rate.Limit(perSecond), Burst: perSecond * 6, ExpiresIn: 3 * time.Minute,
-		})
-		e.Use(middleware.RateLimiterWithConfig(middleware.RateLimiterConfig{
-			Store: store,
-			DenyHandler: func(c echo.Context, _ string, _ error) error {
-				return c.JSON(http.StatusTooManyRequests, map[string]string{"error": "Too many requests. Wait a moment and try again."})
-			},
-		}))
+		e.Use(cmd.LimitVisitors(perSecond))
+		signedIn = append(signedIn, cmd.LimitPeople(perSecond))
 	}
+	// Reading or writing everything at once is costly; these share one allowance per person.
+	costly := cmd.PerMinute(10)
 
 	e.GET("/health", func(c echo.Context) error {
 		return c.JSON(http.StatusOK, map[string]string{"status": "healthy"})
 	})
 
 	e.GET("/auth/config", cmd.AuthConfigHandler)
-	e.POST("/auth/google", cmd.GoogleLoginHandler)
+	e.POST("/auth/google", cmd.GoogleLoginHandler, cmd.LimitSignIns())
 	e.POST("/logout", cmd.LogoutHandler)
 
 	meGroup := e.Group("/me")
-	meGroup.Use(cmd.JWTMiddleware)
+	meGroup.Use(signedIn...)
 	meGroup.GET("", cmd.MeHandler)
 
 	// Protected Routes Group
 	api := e.Group("/transactions")
-	api.Use(cmd.JWTMiddleware)
+	api.Use(signedIn...)
 
 	api.GET("", cmd.GetTransactionsHandler)
-	api.POST("/bulk", cmd.BulkUploadHandler)
-	api.POST("/preview", cmd.PreviewImportHandler)
+	api.POST("/bulk", cmd.BulkUploadHandler, costly)
+	api.POST("/preview", cmd.PreviewImportHandler, costly)
 	api.GET("/totals", cmd.GetTransactionTotalsHandler)
 	api.DELETE("/:id", cmd.DeleteTransactionHandler)
 
 	entries := e.Group("/entries")
-	entries.Use(cmd.JWTMiddleware)
+	entries.Use(signedIn...)
 	entries.POST("", cmd.CreateEntriesHandler)
 	entries.PUT("/:id", cmd.UpdateEntryHandler)
 
 	loans := e.Group("/loans")
-	loans.Use(cmd.JWTMiddleware)
+	loans.Use(signedIn...)
 	loans.GET("", cmd.GetLoansHandler)
 
 	catGroup := e.Group("/categories")
-	catGroup.Use(cmd.JWTMiddleware)
+	catGroup.Use(signedIn...)
 	catGroup.GET("", cmd.GetCategoriesHandler)
 	catGroup.POST("", cmd.CreateCategoryHandler)
 	catGroup.PUT("/:id", cmd.UpdateCategoryHandler)
 	catGroup.DELETE("/:id", cmd.DeleteCategoryHandler)
 
 	settingsGroup := e.Group("/settings")
-	settingsGroup.Use(cmd.JWTMiddleware)
+	settingsGroup.Use(signedIn...)
 	settingsGroup.GET("/backup", cmd.GetBackupSettingsHandler)
 	settingsGroup.PUT("/backup", cmd.SetBackupSettingsHandler)
-	settingsGroup.POST("/backup/run", cmd.RunBackupNowHandler)
-	settingsGroup.GET("/backup/files/:name", cmd.DownloadBackupHandler)
+	settingsGroup.POST("/backup/run", cmd.RunBackupNowHandler, costly)
+	settingsGroup.GET("/backup/files/:name", cmd.DownloadBackupHandler, costly)
 
-	cmd.RegisterNotifications(e.Group("/notifications", cmd.JWTMiddleware))
+	cmd.RegisterNotifications(e.Group("/notifications", signedIn...))
 
 	householdGroup := e.Group("/household")
-	householdGroup.Use(cmd.JWTMiddleware)
+	householdGroup.Use(signedIn...)
 	householdGroup.GET("", cmd.GetHouseholdHandler)
-	householdGroup.POST("/members", cmd.AddHouseholdMemberHandler)
+	householdGroup.POST("/members", cmd.AddHouseholdMemberHandler, cmd.PerHour(20))
 	householdGroup.DELETE("/members/:id", cmd.RemoveHouseholdMemberHandler)
 	householdGroup.GET("/activity", cmd.HouseholdActivityHandler)
 
 	exportGroup := e.Group("/export")
-	exportGroup.Use(cmd.JWTMiddleware)
-	exportGroup.GET("", cmd.ExportHandler)
+	exportGroup.Use(signedIn...)
+	exportGroup.GET("", cmd.ExportHandler, costly)
 
 	importGroup := e.Group("/import")
-	importGroup.Use(cmd.JWTMiddleware)
-	importGroup.POST("/backup", cmd.RestoreBackupHandler)
-	importGroup.POST("/cashew/preview", cmd.PreviewCashewHandler)
-	importGroup.POST("/cashew", cmd.ImportCashewHandler)
+	importGroup.Use(signedIn...)
+	importGroup.POST("/backup", cmd.RestoreBackupHandler, costly)
+	importGroup.POST("/cashew/preview", cmd.PreviewCashewHandler, costly)
+	importGroup.POST("/cashew", cmd.ImportCashewHandler, costly)
 
 	budgetGroup := e.Group("/budget")
-	budgetGroup.Use(cmd.JWTMiddleware)
+	budgetGroup.Use(signedIn...)
 	budgetGroup.GET("/months", cmd.GetBudgetWorkspaceHandler)
 	budgetGroup.GET("/history", cmd.GetBudgetHistoryHandler)
 	budgetGroup.GET("/bucket-categories", cmd.GetWorkbookBucketCategoriesHandler)
@@ -174,7 +169,7 @@ func main() {
 	budgetGroup.GET("/tags", cmd.GetTagsHandler)
 	budgetGroup.GET("/tags/:tag", cmd.GetTagEntriesHandler)
 	budgetGroup.DELETE("/tags/entries/:id", cmd.DeleteTagEntryHandler)
-	budgetGroup.POST("/import-xlsx", cmd.ImportWorkbookToDBHandler)
+	budgetGroup.POST("/import-xlsx", cmd.ImportWorkbookToDBHandler, costly)
 	budgetGroup.GET("/savings", cmd.GetSavingsPlansHandler)
 	budgetGroup.POST("/savings", cmd.UpsertSavingsPlanHandler)
 	budgetGroup.DELETE("/savings", cmd.DeleteSavingsPlanHandler)
@@ -192,11 +187,12 @@ func main() {
 	e.Logger.Fatal(e.Start(":" + port))
 }
 
-// rateLimit is RATE_LIMIT_PER_REQUEST, the requests per second one visitor may make; 0 means no limit.
+// rateLimit is RATE_LIMIT_PER_REQUEST, the requests per second one signed-in person may make; an address gets
+// a few times that. Forgetting it keeps the usual limit; only 0 turns it off.
 func rateLimit() int {
 	raw := os.Getenv("RATE_LIMIT_PER_REQUEST")
 	if raw == "" {
-		return 0
+		return 10
 	}
 	n, err := strconv.Atoi(raw)
 	if err != nil || n < 0 {

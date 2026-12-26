@@ -1,10 +1,10 @@
 package cmd
 
 import (
-	"budget-predictor/db"
 	"encoding/json"
 	"errors"
 	"io"
+	"masanta-api/db"
 	"net/http"
 	"strings"
 	"time"
@@ -166,7 +166,10 @@ func restoreBackup(tx *sqlx.Tx, userID string, doc backupDoc, replace bool) (res
 		if trimLabel(a.Category) == "" || a.Amount < 0 {
 			continue
 		}
-		res, err := tx.Exec(`INSERT INTO category_allowances (user_id, category, amount, rollover) VALUES ($1, $2, $3, $4) ON CONFLICT (user_id, category) DO NOTHING`, userID, trimLabel(a.Category), a.Amount, a.Rollover)
+		if !validDate(a.CreatedOn) {
+			a.CreatedOn = ""
+		}
+		res, err := tx.Exec(`INSERT INTO category_allowances (user_id, category, amount, rollover, created_at) VALUES ($1, $2, $3, $4, COALESCE(NULLIF($5, '')::date, now())) ON CONFLICT (user_id, category) DO NOTHING`, userID, trimLabel(a.Category), a.Amount, a.Rollover, a.CreatedOn)
 		if err != nil {
 			return n, err
 		}
@@ -209,8 +212,17 @@ func restoreBackup(tx *sqlx.Tx, userID string, doc backupDoc, replace bool) (res
 		if err != nil {
 			return n, err
 		}
-		if _, err := tx.Exec(`INSERT INTO debt_balances (debt_id, month_start, balance) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING`, id, monthStart, d.Balance); err != nil {
-			return n, err
+		if len(d.History) == 0 {
+			// An older backup knows only what is owed now.
+			d.History = []exportDebtBalance{{MonthStart: monthStart, Balance: d.Balance}}
+		}
+		for _, b := range d.History {
+			if !validDate(b.MonthStart) || b.Balance < 0 {
+				continue
+			}
+			if _, err := tx.Exec(`INSERT INTO debt_balances (debt_id, month_start, balance) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING`, id, b.MonthStart, b.Balance); err != nil {
+				return n, err
+			}
 		}
 		n.Debts++
 	}

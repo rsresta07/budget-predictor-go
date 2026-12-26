@@ -1,11 +1,11 @@
 package cmd
 
 import (
-	"budget-predictor/bs"
-	"budget-predictor/db"
-	"budget-predictor/xlsx"
 	"database/sql"
 	"errors"
+	"masanta-api/bs"
+	"masanta-api/db"
+	"masanta-api/xlsx"
 	"math"
 	"net/http"
 	"strconv"
@@ -1129,7 +1129,7 @@ func UpsertSavingsPlanHandler(c echo.Context) error {
 			return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		}
 		if d < 0 {
-			if err := movePlace(tx, userID, name, d, req.CollectedTotal, ""); err != nil {
+			if err := settleGoal(tx, userID, name, ""); err != nil {
 				return fail(c, err)
 			}
 		}

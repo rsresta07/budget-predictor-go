@@ -9,8 +9,8 @@ import (
 	"strings"
 	"time"
 
-	"budget-predictor/bs"
-	"budget-predictor/db"
+	"masanta-api/bs"
+	"masanta-api/db"
 
 	"github.com/labstack/echo/v4"
 )

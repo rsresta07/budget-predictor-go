@@ -1,4 +1,4 @@
-module budget-predictor
+module masanta-api
 
 go 1.25.5
 

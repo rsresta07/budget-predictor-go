@@ -1,7 +1,7 @@
 package cmd
 
 import (
-	"budget-predictor/db"
+	"masanta-api/db"
 	"net/http"
 	"os"
 	"time"

@@ -13,7 +13,7 @@ GOOSE ?= $(shell command -v goose 2>/dev/null || echo $(HOME)/go/bin/goose)
 MIGRATION_DIR := migration
 env_value = $(shell grep -E '^$(1)=' .env 2>/dev/null | head -n1 | cut -d= -f2-)
 GOOSE_RUN = PGHOST='$(call env_value,DB_HOST)' PGPORT='$(call env_value,DB_PORT)' PGUSER='$(call env_value,DB_USER)' PGPASSWORD='$(call env_value,DB_PASSWORD)' PGDATABASE='$(call env_value,DB_NAME)' PGSSLMODE='$(or $(call env_value,DB_SSLMODE),prefer)' $(GOOSE) -dir $(MIGRATION_DIR) postgres ""
-WEB_DIR := ../budget-predictor-next
+WEB_DIR := ../masanta-ui
 
 
 # --------------------------------------------------
@@ -135,7 +135,7 @@ dev:
 
 
 # --------------------------------------------------
-# Frontend (../budget-predictor-next)
+# Frontend (../masanta-ui)
 # --------------------------------------------------
 
 .PHONY: web.install

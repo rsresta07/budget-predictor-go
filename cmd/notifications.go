@@ -6,14 +6,11 @@ import (
 	"net/http"
 	"slices"
 	"strings"
-	"time"
 
-	"budget-predictor/db"
-	"budget-predictor/notify"
+	"masanta-api/db"
+	"masanta-api/notify"
 
 	"github.com/labstack/echo/v4"
-	"github.com/labstack/echo/v4/middleware"
-	"golang.org/x/time/rate"
 )
 
 // notifier is nil while the FIREBASE_* settings are missing. Then nothing is queued or sent, and
@@ -49,23 +46,12 @@ func StartNotifications(ctx context.Context) {
 
 // RegisterNotifications mounts the routes. They always act on the signed-in person, also in a shared budget.
 func RegisterNotifications(g *echo.Group) {
-	perUser := func(perMinute int) echo.MiddlewareFunc {
-		return middleware.RateLimiterWithConfig(middleware.RateLimiterConfig{
-			Store: middleware.NewRateLimiterMemoryStoreWithConfig(middleware.RateLimiterMemoryStoreConfig{
-				Rate: rate.Limit(float64(perMinute) / 60), Burst: perMinute, ExpiresIn: 3 * time.Minute,
-			}),
-			IdentifierExtractor: func(c echo.Context) (string, error) { id, _ := c.Get("user_id").(string); return id, nil },
-			DenyHandler: func(c echo.Context, _ string, _ error) error {
-				return c.JSON(http.StatusTooManyRequests, map[string]string{"error": "Too many tries. Wait a minute."})
-			},
-		})
-	}
 	g.GET("/push/config", PushConfigHandler)
 	on := g.Group("", requireNotifier)
 	on.GET("/push/status", PushStatusHandler)
-	on.POST("/push/subscribe", SubscribePushHandler, perUser(30))
-	on.POST("/push/unsubscribe", UnsubscribePushHandler, perUser(30))
-	on.POST("/push/test", TestPushHandler, perUser(5))
+	on.POST("/push/subscribe", SubscribePushHandler, PerMinute(30))
+	on.POST("/push/unsubscribe", UnsubscribePushHandler, PerMinute(30))
+	on.POST("/push/test", TestPushHandler, PerMinute(5))
 	on.GET("", ListNotificationsHandler)
 	on.GET("/unread-count", UnreadNotificationsHandler)
 	on.POST("/read-all", ReadNotificationsHandler)
@@ -154,7 +140,7 @@ func TestPushHandler(c echo.Context) error {
 		return nil
 	}
 	sent, err := notifier.SendNow(c.Request().Context(), userID, notify.Message{
-		Title: "Notifications work", Body: "This is a test from Budget Predictor.", URL: "/", Tag: "test",
+		Title: "Notifications work", Body: "This is a test from Masanta.", URL: "/", Tag: "test",
 	})
 	if err != nil {
 		log.Printf("notify: test: %v", err)

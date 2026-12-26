@@ -27,4 +27,6 @@ cashew-db*
 *.db
 budget-backup-*.json
 budget-ledger-*.csv
+masanta-backup-*.json
+masanta-ledger-*.csv
 *.xlsx

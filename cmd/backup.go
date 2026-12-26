@@ -11,7 +11,7 @@ import (
 	"strings"
 	"time"
 
-	"budget-predictor/db"
+	"masanta-api/db"
 
 	"github.com/labstack/echo/v4"
 )

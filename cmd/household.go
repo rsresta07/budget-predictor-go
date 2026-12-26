@@ -1,8 +1,8 @@
 package cmd
 
 import (
-	"budget-predictor/db"
 	"errors"
+	"masanta-api/db"
 	"math"
 	"net/http"
 	"sort"

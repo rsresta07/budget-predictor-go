@@ -1,12 +1,12 @@
 package cmd
 
 import (
-	"budget-predictor/bs"
-	"budget-predictor/cashew"
-	"budget-predictor/db"
 	"encoding/json"
 	"errors"
 	"io"
+	"masanta-api/bs"
+	"masanta-api/cashew"
+	"masanta-api/db"
 	"math"
 	"net/http"
 	"os"

@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"budget-predictor/bs"
+	"masanta-api/bs"
 )
 
 func TestBillReminder(t *testing.T) {

@@ -1,7 +1,6 @@
 package cmd
 
 import (
-	"budget-predictor/db"
 	"crypto/rsa"
 	"database/sql"
 	"encoding/base64"
@@ -9,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"masanta-api/db"
 	"math/big"
 	"net/http"
 	"os"

@@ -1,6 +1,7 @@
 # Render blueprint for the free plan. Steps: ../DEPLOY.md
 services:
   - type: web
+    # The old name on purpose: Render makes a new service, at a new address, for a new name.
     name: budget-predictor-api
     runtime: go
     plan: free

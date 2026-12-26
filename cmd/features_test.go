@@ -1,7 +1,7 @@
 package cmd
 
 import (
-	"budget-predictor/bs"
+	"masanta-api/bs"
 	"testing"
 	"time"
 )

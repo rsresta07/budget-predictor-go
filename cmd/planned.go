@@ -6,9 +6,9 @@ import (
 	"net/http"
 	"time"
 
-	"budget-predictor/bs"
-	"budget-predictor/db"
-	"budget-predictor/xlsx"
+	"masanta-api/bs"
+	"masanta-api/db"
+	"masanta-api/xlsx"
 
 	"github.com/labstack/echo/v4"
 )

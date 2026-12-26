@@ -1,12 +1,12 @@
 package cmd
 
 import (
-	"budget-predictor/db"
-	"budget-predictor/nlp"
 	"bytes"
 	"encoding/csv"
 	"errors"
 	"io"
+	"masanta-api/db"
+	"masanta-api/nlp"
 	"net/http"
 	"regexp"
 	"strconv"

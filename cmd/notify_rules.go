@@ -7,9 +7,9 @@ import (
 	"strings"
 	"time"
 
-	"budget-predictor/bs"
-	"budget-predictor/db"
-	"budget-predictor/notify"
+	"masanta-api/bs"
+	"masanta-api/db"
+	"masanta-api/notify"
 )
 
 // The kinds of notification a person can switch off.

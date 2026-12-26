@@ -1,9 +1,9 @@
 package cmd
 
 import (
-	"budget-predictor/db"
 	"encoding/csv"
 	"fmt"
+	"masanta-api/db"
 	"net/http"
 	"strconv"
 	"time"
@@ -53,6 +53,20 @@ type exportAllowance struct {
 	Category string  `json:"category" db:"category"`
 	Amount   float64 `json:"amount" db:"amount"`
 	Rollover bool    `json:"rollover" db:"rollover"`
+	// CreatedOn is when the limit began: unspent money carries over from that month on. Missing in older backups.
+	CreatedOn string `json:"created_on,omitempty" db:"created_on"`
+}
+
+// exportDebt is a debt with what was owed in earlier months, which net worth is drawn from.
+type exportDebt struct {
+	Debt
+	History []exportDebtBalance `json:"history,omitempty" db:"-"`
+}
+
+type exportDebtBalance struct {
+	DebtID     string  `json:"-" db:"debt_id"`
+	MonthStart string  `json:"month_start" db:"month_start"`
+	Balance    float64 `json:"balance" db:"balance"`
 }
 
 type exportPlanned struct {
@@ -76,7 +90,7 @@ type backupDoc struct {
 	Recurring    []RecurringItem       `json:"recurring"`
 	Allowances   []exportAllowance     `json:"allowances"`
 	Tags         []TagEntry            `json:"tags"`
-	Debts        []Debt                `json:"debts"`
+	Debts        []exportDebt          `json:"debts"`
 	Planned      []exportPlanned       `json:"planned"`
 	AccountPrefs []accountPref         `json:"account_prefs"`
 	GoalPlaces   []exportPlace         `json:"goal_places"`
@@ -126,7 +140,7 @@ func collectBackup(userID string) (backupDoc, error) {
 		return backupDoc{}, err
 	}
 	var allowances []exportAllowance
-	if err := db.DB.Select(&allowances, `SELECT category, amount, rollover FROM category_allowances WHERE user_id = $1 ORDER BY category`, userID); err != nil {
+	if err := db.DB.Select(&allowances, `SELECT category, amount, rollover, TO_CHAR(created_at, 'YYYY-MM-DD') AS created_on FROM category_allowances WHERE user_id = $1 ORDER BY category`, userID); err != nil {
 		return backupDoc{}, err
 	}
 
@@ -134,9 +148,21 @@ func collectBackup(userID string) (backupDoc, error) {
 	if err := db.DB.Select(&tags, `SELECT id, tag, amount, category, note, TO_CHAR(spent_on, 'YYYY-MM-DD') AS spent_on FROM spend_tags WHERE user_id = $1 ORDER BY spent_on`, userID); err != nil {
 		return backupDoc{}, err
 	}
-	var debts []Debt
+	var debts []exportDebt
 	if err := db.DB.Select(&debts, `SELECT id, name, balance, apr, min_payment FROM debts WHERE user_id = $1 ORDER BY name`, userID); err != nil {
 		return backupDoc{}, err
+	}
+	var balances []exportDebtBalance
+	if err := db.DB.Select(&balances, `SELECT b.debt_id, TO_CHAR(b.month_start, 'YYYY-MM-DD') AS month_start, b.balance
+		FROM debt_balances b JOIN debts d ON d.id = b.debt_id WHERE d.user_id = $1 ORDER BY b.month_start`, userID); err != nil {
+		return backupDoc{}, err
+	}
+	for i := range debts {
+		for _, b := range balances {
+			if b.DebtID == debts[i].ID {
+				debts[i].History = append(debts[i].History, b)
+			}
+		}
 	}
 
 	planned := []exportPlanned{}
@@ -183,7 +209,7 @@ func collectBackup(userID string) (backupDoc, error) {
 		tags = []TagEntry{}
 	}
 	if debts == nil {
-		debts = []Debt{}
+		debts = []exportDebt{}
 	}
 
 	return backupDoc{
@@ -217,12 +243,12 @@ func ExportHandler(c echo.Context) error {
 	c.Response().Header().Set("Cache-Control", "no-store")
 
 	if format == "json" {
-		c.Response().Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="budget-backup-%s.json"`, stamp))
+		c.Response().Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="masanta-backup-%s.json"`, stamp))
 		return c.JSON(http.StatusOK, doc)
 	}
 
 	c.Response().Header().Set(echo.HeaderContentType, "text/csv; charset=utf-8")
-	c.Response().Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="budget-ledger-%s.csv"`, stamp))
+	c.Response().Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="masanta-ledger-%s.csv"`, stamp))
 	c.Response().WriteHeader(http.StatusOK)
 	w := csv.NewWriter(c.Response())
 	f := func(v float64) string { return strconv.FormatFloat(v, 'f', 2, 64) }

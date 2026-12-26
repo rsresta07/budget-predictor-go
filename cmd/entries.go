@@ -1,9 +1,8 @@
 package cmd
 
 import (
-	"budget-predictor/db"
 	"errors"
-	"fmt"
+	"masanta-api/db"
 	"math"
 	"net/http"
 	"strings"
@@ -122,7 +121,7 @@ func applyEntry(tx *sqlx.Tx, userID, actorID string, e Entry, sign float64, rate
 		}
 		cash = -applied
 		if e.Bucket == futureBucketName {
-			if err := moveGoal(tx, userID, e.Category, m.Start, applied, "deposit", e.Account); err != nil {
+			if err := shiftGoal(tx, userID, e.Category, m.Start, applied, "deposit", e.Account, belowZero); err != nil {
 				return err
 			}
 		}
@@ -196,22 +195,45 @@ func applyEntry(tx *sqlx.Tx, userID, actorID string, e Entry, sign float64, rate
 	return nil
 }
 
-func applyToGoal(tx *sqlx.Tx, userID, monthID string, start time.Time, e Entry, cash float64, adding bool) error {
-	var held float64
-	err := tx.Get(&held, `SELECT collected_total FROM savings_plans WHERE user_id = $1 AND LOWER(name) = LOWER($2) FOR UPDATE`, userID, e.Goal)
-	if errors.Is(err, errNoRows) {
-		if adding {
-			return entryError("That goal no longer exists.")
+// belowZero lets a goal pass below zero until settleGoal looks at the end result.
+var belowZero = math.Inf(-1)
+
+// settleGoals checks the goals that entries touched, once all of them are applied.
+func settleGoals(tx *sqlx.Tx, userID string, entries ...Entry) error {
+	for _, e := range entries {
+		goal := e.Goal
+		if e.Kind == "expense" && e.Bucket == futureBucketName {
+			goal = e.Category
 		}
-	} else if err != nil {
+		if goal == "" {
+			continue
+		}
+		if err := settleGoal(tx, userID, goal, e.Account); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// sameMoney reports whether only the title or note differ, so no total has to move. An entry whose goal or
+// account is gone can then still be corrected.
+func sameMoney(a, b Entry) bool {
+	a.Name, a.Note, b.Name, b.Note = "", "", "", ""
+	return a == b
+}
+
+func applyToGoal(tx *sqlx.Tx, userID, monthID string, start time.Time, e Entry, cash float64, adding bool) error {
+	var known bool
+	if err := tx.Get(&known, `SELECT EXISTS (SELECT 1 FROM savings_plans WHERE user_id = $1 AND LOWER(name) = LOWER($2))`, userID, e.Goal); err != nil {
 		return err
-	} else if adding && held+cash < -0.004 {
-		return entryError(fmt.Sprintf("%s holds only NPR %.2f.", e.Goal, held))
+	}
+	if adding && !known {
+		return entryError("That goal no longer exists. Choose another one, or No goal.")
 	}
 	if _, err := shiftRow(tx, "month_expenses", "category", monthID, e.Goal, futureBucketName, cash); err != nil {
 		return err
 	}
-	return moveGoal(tx, userID, e.Goal, start, cash, "entry", e.Account)
+	return shiftGoal(tx, userID, e.Goal, start, cash, "entry", e.Account, belowZero)
 }
 
 // Loan is what is still open with one person.
@@ -375,6 +397,9 @@ func saveEntry(tx *sqlx.Tx, userID, actorID string, e Entry, rates map[string]fl
 	if err := applyEntry(tx, userID, actorID, e, 1, rates); err != nil {
 		return "", err
 	}
+	if err := settleGoals(tx, userID, e); err != nil {
+		return "", err
+	}
 	cat, err := categoryID(tx, userID, e.Category, e.Bucket)
 	if err != nil {
 		return "", err
@@ -479,11 +504,19 @@ func UpdateEntryHandler(c echo.Context) error {
 		return fail(c, err)
 	}
 	// An entry that was never counted in its month (a bank statement row) stays that way.
-	if old.Linked {
+	if old.Linked && sameMoney(old.Entry, e) {
+		// The month was changed here, so a later Cashew import must leave it alone.
+		if _, err := tx.Exec(`UPDATE budget_months SET source = '' WHERE user_id = $1 AND $2::date BETWEEN start_date AND end_date`, userID, e.Date); err != nil {
+			return fail(c, err)
+		}
+	} else if old.Linked {
 		if err := applyEntry(tx, userID, actorOf(c, userID), old.Entry, -1, rates); err != nil {
 			return entryFail(c, err)
 		}
 		if err := applyEntry(tx, userID, actorOf(c, userID), e, 1, rates); err != nil {
+			return entryFail(c, err)
+		}
+		if err := settleGoals(tx, userID, old.Entry, e); err != nil {
 			return entryFail(c, err)
 		}
 	}
@@ -531,6 +564,9 @@ func DeleteTransactionHandler(c echo.Context) error {
 	}
 	if old.Linked {
 		if err := applyEntry(tx, userID, actorOf(c, userID), old.Entry, -1, rates); err != nil {
+			return entryFail(c, err)
+		}
+		if err := settleGoals(tx, userID, old.Entry); err != nil {
 			return entryFail(c, err)
 		}
 	}

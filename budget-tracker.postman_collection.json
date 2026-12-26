@@ -71,7 +71,7 @@
               "key": "file",
               "type": "file",
               "uuid": "e65d7c2b-1f38-46fc-a716-7b5cf2b4a377",
-              "src": "/home/chaaku/projects/budget-predictor/test.csv"
+              "src": "test.csv"
             }
           ]
         },

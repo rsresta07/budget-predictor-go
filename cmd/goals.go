@@ -1,16 +1,17 @@
 package cmd
 
 import (
-	"budget-predictor/db"
-	"budget-predictor/xlsx"
 	"database/sql"
 	"errors"
+	"fmt"
 	"github.com/lib/pq"
+	"masanta-api/db"
+	"masanta-api/xlsx"
 	"math"
 	"strings"
 	"time"
 
-	"budget-predictor/bs"
+	"masanta-api/bs"
 
 	"github.com/jmoiron/sqlx"
 )
@@ -23,6 +24,16 @@ const futureBucketName = "Future You"
 // goal is not an error: only goals named like the expense are touched. account is where the money came from
 // or went to, if known: it is where the goal's money is kept.
 func moveGoal(tx *sqlx.Tx, userID, name string, monthStart time.Time, delta float64, kind, account string) error {
+	if err := shiftGoal(tx, userID, name, monthStart, delta, kind, account, 0); err != nil {
+		return err
+	}
+	return settleGoal(tx, userID, name, account)
+}
+
+// shiftGoal is moveGoal for entries: the goal may pass below zero on the way, down to lowest, because changing
+// an entry takes the old version out before the new one goes in. Stopping at zero there would lose what the goal
+// already paid for. Always call settleGoal afterwards, in the same transaction.
+func shiftGoal(tx *sqlx.Tx, userID, name string, monthStart time.Time, delta float64, kind, account string, lowest float64) error {
 	var cur struct {
 		Name      string  `db:"name"`
 		Collected float64 `db:"collected_total"`
@@ -34,7 +45,7 @@ func moveGoal(tx *sqlx.Tx, userID, name string, monthStart time.Time, delta floa
 	if err != nil {
 		return err
 	}
-	applied := math.Max(0, cur.Collected+delta) - cur.Collected
+	applied := math.Max(lowest, cur.Collected+delta) - cur.Collected
 	if math.Abs(applied) < 0.005 {
 		return nil
 	}
@@ -46,7 +57,54 @@ func moveGoal(tx *sqlx.Tx, userID, name string, monthStart time.Time, delta floa
 	if err != nil {
 		return err
 	}
-	return movePlace(tx, userID, cur.Name, applied, cur.Collected+applied, trimLabel(account))
+	account = trimLabel(account)
+	if account == "" {
+		return nil
+	}
+	if applied > 0 {
+		return addPlace(tx, userID, cur.Name, account, applied)
+	}
+	_, err = tx.Exec(`UPDATE goal_places SET amount = GREATEST(0, amount + $4::numeric) WHERE user_id = $1 AND LOWER(goal) = LOWER($2) AND LOWER(account) = LOWER($3)`,
+		userID, cur.Name, account, applied)
+	return err
+}
+
+// settleGoal finishes one or more shiftGoal calls: it refuses a goal that ends below zero, and keeps goal_places
+// from adding up to more than the goal holds. What has to go leaves the named account first, then the fullest.
+func settleGoal(tx *sqlx.Tx, userID, name, account string) error {
+	name = strings.TrimSpace(name)
+	var collected float64
+	err := tx.Get(&collected, `SELECT collected_total FROM savings_plans WHERE user_id = $1 AND LOWER(name) = LOWER($2)`, userID, name)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if collected < -0.004 {
+		return entryError(fmt.Sprintf("There is not enough money in %s: NPR %.2f is missing. Some of it may already be used.", name, -collected))
+	}
+	var places []GoalMoney
+	if err := tx.Select(&places, `SELECT account, amount FROM goal_places WHERE user_id = $1 AND LOWER(goal) = LOWER($2)
+		ORDER BY LOWER(account) = LOWER($3) DESC, amount DESC`, userID, name, trimLabel(account)); err != nil {
+		return err
+	}
+	need := -collected
+	for _, p := range places {
+		need += p.Amount
+	}
+	for _, p := range places {
+		take := math.Min(need, p.Amount)
+		if take < 0.005 {
+			break
+		}
+		need -= take
+		if _, err := tx.Exec(`UPDATE goal_places SET amount = amount - $4 WHERE user_id = $1 AND LOWER(goal) = LOWER($2) AND account = $3`, userID, name, p.Account, take); err != nil {
+			return err
+		}
+	}
+	_, err = tx.Exec(`DELETE FROM goal_places WHERE user_id = $1 AND LOWER(goal) = LOWER($2) AND amount < 0.005`, userID, name)
+	return err
 }
 
 // GoalMoney is NPR of a goal by account.
@@ -58,42 +116,6 @@ type GoalMoney struct {
 func addPlace(q sqlx.Execer, userID, goal, account string, amount float64) error {
 	_, err := q.Exec(`INSERT INTO goal_places (user_id, goal, account, amount) VALUES ($1, $2, $3, $4)
 		ON CONFLICT (user_id, LOWER(goal), LOWER(account)) DO UPDATE SET amount = goal_places.amount + EXCLUDED.amount`, userID, goal, account, amount)
-	return err
-}
-
-// movePlace keeps goal_places in step with a goal that now holds collected. Money put in stays in the account
-// it came from. Money taken out leaves the named account first, then the fullest; with no name, whatever no
-// account is known for goes first.
-func movePlace(tx *sqlx.Tx, userID, goal string, delta, collected float64, account string) error {
-	if delta > 0 {
-		if account == "" {
-			return nil
-		}
-		return addPlace(tx, userID, goal, account, delta)
-	}
-	var places []GoalMoney
-	if err := tx.Select(&places, `SELECT account, amount FROM goal_places WHERE user_id = $1 AND LOWER(goal) = LOWER($2)
-		ORDER BY LOWER(account) = LOWER($3) DESC, amount DESC`, userID, goal, account); err != nil || len(places) == 0 {
-		return err
-	}
-	need := -delta
-	if !strings.EqualFold(places[0].Account, account) {
-		need = -collected
-		for _, p := range places {
-			need += p.Amount
-		}
-	}
-	for _, p := range places {
-		take := math.Min(need, p.Amount)
-		if take < 0.005 {
-			break
-		}
-		need -= take
-		if _, err := tx.Exec(`UPDATE goal_places SET amount = amount - $4 WHERE user_id = $1 AND LOWER(goal) = LOWER($2) AND account = $3`, userID, goal, p.Account, take); err != nil {
-			return err
-		}
-	}
-	_, err := tx.Exec(`DELETE FROM goal_places WHERE user_id = $1 AND amount < 0.005`, userID)
 	return err
 }
 

@@ -1,12 +1,12 @@
 package cmd
 
 import (
-	"budget-predictor/db"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log"
+	"masanta-api/db"
 	"net/http"
 	"strconv"
 	"strings"
@@ -154,6 +154,9 @@ type rateTable struct {
 	Stale     bool               `json:"stale"`
 }
 
+// minRatesRefetch stops repeated taps on refresh from hammering the bank. The rates change once a day.
+const minRatesRefetch = time.Minute
+
 var refreshMu sync.Mutex
 
 func loadRates() (rateTable, time.Time, error) {
@@ -196,7 +199,11 @@ func ensureRates(force bool) (rateTable, error) {
 	refreshMu.Lock()
 	defer refreshMu.Unlock()
 	// Another request may have refreshed while we waited.
-	if t2, newest2, err := loadRates(); err == nil && !force && !newest2.IsZero() && time.Since(newest2) < ratesTTL {
+	fresh := ratesTTL
+	if force {
+		fresh = minRatesRefetch
+	}
+	if t2, newest2, err := loadRates(); err == nil && !newest2.IsZero() && time.Since(newest2) < fresh {
 		return t2, nil
 	}
 	live, ferr := fetchLiveRates(time.Now())

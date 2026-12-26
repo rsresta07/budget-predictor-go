@@ -1,7 +1,7 @@
 package cashew
 
 import (
-	"budget-predictor/bs"
+	"masanta-api/bs"
 	"math"
 	"regexp"
 	"slices"

@@ -1,7 +1,7 @@
 package nlp
 
 import (
-	"budget-predictor/db"
+	"masanta-api/db"
 )
 
 var (

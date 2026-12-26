@@ -1,9 +1,9 @@
 package nlp
 
 import (
-	"budget-predictor/db"
 	"encoding/csv"
 	"io"
+	"masanta-api/db"
 	"strconv"
 	"sync"
 )

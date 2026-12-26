@@ -3,7 +3,7 @@ package db
 import (
 	"log"
 
-	"budget-predictor/migration"
+	"masanta-api/migration"
 
 	"github.com/jmoiron/sqlx"
 	_ "github.com/lib/pq"
