@@ -53,7 +53,7 @@ To work in a budget someone shared with you, send `X-Workspace: <owner's user id
 |---|---|
 | Money | A number in NPR with up to 2 decimals. Account balances are in the account's own `currency` |
 | Date | `"YYYY-MM-DD"` |
-| Nepali month | `bs_year` such as `2083` and `bs_month`, 1 = Baisakh to 12 = Chaitra |
+| Month | `bs_year` and `bs_month` in the calendar of the budget: `2083` and 1 = Baisakh to 12 = Chaitra, or `2026` and 1 = January to 12 = December. Send `calendar` (`nepali` or `english`) with them; left out means Nepali |
 | Bucket | `"Fundamentals"` (needs), `"Fun Bucket"` (wants), `"Future You"` (savings) |
 
 ---
@@ -68,7 +68,7 @@ To work in a budget someone shared with you, send `X-Workspace: <owner's user id
 | 401 | Not signed in, or the session ended |
 | 403 | That budget is not shared with you, or only the owner may do this |
 | 404 | It does not exist, or is not yours |
-| 409 | It exists already, or can't be done now |
+| 409 | It exists already, can't be done now, or was meant for the other kind of months |
 | 429 | Too many requests; `Retry-After` says how many seconds to wait |
 | 500 | A server fault |
 | 502 | Firebase refused a test message |
@@ -85,6 +85,7 @@ To work in a budget someone shared with you, send `X-Workspace: <owner's user id
 | Person | All signed-in routes | 10 a second, bursts of 60 |
 | Person | Imports, previews, export, server backups, together | 10 a minute |
 | Person | `POST /household/members` | 20 an hour |
+| Person | `PUT /budget/calendar` | 10 an hour |
 | Person | Push subscribe, unsubscribe / test | 30 each / 5 a minute |
 
 The first and third follow `RATE_LIMIT_PER_REQUEST`. Counts live in memory. Reasons: [ADR 1](./adr/0001-rate-limiting.md).

@@ -3,7 +3,6 @@ package cmd
 import (
 	"bytes"
 	"encoding/json"
-	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -37,10 +36,10 @@ func newBudget(t *testing.T) budget {
 	}
 	b := budget{t: t, day: time.Now().Format(dateLayout)}
 	b.get(&b.user, `INSERT INTO users (email, password_hash) VALUES (uuid_generate_v4()::text || '@example.com', '') RETURNING id`)
-	start, end := bs.Containing(time.Now()).Range()
+	start, end := bs.Containing(bs.Nepali, time.Now()).Range()
 	var month string
 	b.get(&month, `INSERT INTO budget_months (user_id, name, start_date, end_date, starting_balance) VALUES ($1, $2, $3, $4, 1200) RETURNING id`,
-		b.user, bs.Containing(time.Now()).Label(), start.Format(dateLayout), end.Format(dateLayout))
+		b.user, bs.Containing(bs.Nepali, time.Now()).Label(), start.Format(dateLayout), end.Format(dateLayout))
 	db.DB.MustExec(`INSERT INTO month_accounts (month_id, account, amount) VALUES ($1, 'Bank', 1000), ($1, 'Cash', 200)`, month)
 	db.DB.MustExec(`INSERT INTO savings_plans (user_id, name, target_amount) VALUES ($1, 'Laptop', 5000)`, b.user)
 	return b
@@ -175,37 +174,11 @@ func TestBackupKeepsLimitStartAndDebtHistory(t *testing.T) {
 	}
 }
 
-// Until English months are supported, a backup with them is refused before anything is touched.
-func TestBackupWithEnglishMonthsIsRefused(t *testing.T) {
-	b := newBudget(t)
-	for name, file := range map[string]string{
-		"field": `{"exported_at": "2026-12-26T00:00:00Z", "calendar": "english"}`,
-		"names": `{"months": [{"name": "December 2026", "start_date": "2026-12-01", "end_date": "2026-12-31"}]}`,
-	} {
-		var body bytes.Buffer
-		w := multipart.NewWriter(&body)
-		part, _ := w.CreateFormFile("file", "backup.json")
-		_, _ = part.Write([]byte(file))
-		_ = w.Close()
-		req := httptest.NewRequest(http.MethodPost, "/?mode=replace", &body)
-		req.Header.Set("Content-Type", w.FormDataContentType())
-		rec := httptest.NewRecorder()
-		c := echo.New().NewContext(req, rec)
-		c.Set("user_id", b.user)
-		if err := RestoreBackupHandler(c); err != nil {
-			t.Fatal(err)
-		}
-		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "English months") {
-			t.Fatalf("%s: %d %s", name, rec.Code, rec.Body)
-		}
-	}
-	b.want(0, 0, 1000) // "replace" cleared nothing
-}
-
+// An English month in a Nepali budget is a mistake, but its totals belong to its own dates.
 func TestEnglishMonthsAreNotRenamed(t *testing.T) {
 	b := newBudget(t)
 	db.DB.MustExec(`INSERT INTO budget_months (user_id, name, start_date, end_date) VALUES ($1, 'June 2026', '2026-06-01', '2026-06-30'), ($1, 'Asaar 2080', '2023-06-15', '2023-07-14')`, b.user)
-	if err := EnsureCurrentMonths(b.user, time.Now()); err != nil {
+	if _, err := EnsureCurrentMonths(b.user, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	var names []string

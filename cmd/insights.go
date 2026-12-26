@@ -46,7 +46,7 @@ type AllowanceSummary struct {
 }
 
 // loadAllowances returns every limit with what is spent and left this month.
-func loadAllowances(userID string, now time.Time) ([]Allowance, error) {
+func loadAllowances(userID string, cal bs.Calendar, now time.Time) ([]Allowance, error) {
 	list := []Allowance{}
 	if err := db.DB.Select(&list, `SELECT category, amount, rollover, created_at FROM category_allowances WHERE user_id = $1 ORDER BY category`, userID); err != nil {
 		return nil, err
@@ -84,10 +84,10 @@ func loadAllowances(userID string, now time.Time) ([]Allowance, error) {
 	for i := range list {
 		a := &list[i]
 		key := strings.ToLower(a.Category)
-		first := bs.Containing(a.CreatedAt)
+		first := bs.Containing(cal, a.CreatedAt)
 		var series []float64
 		for _, m := range months {
-			if bs.Containing(m.Start).Before(first) {
+			if bs.Containing(cal, m.Start).Before(first) {
 				continue
 			}
 			series = append(series, spent[m.ID][key])
@@ -112,10 +112,11 @@ func GetAllowancesHandler(c echo.Context) error {
 		return c.JSON(http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
 	}
 	now := time.Now()
-	if err := EnsureCurrentMonths(userID, now); err != nil {
+	cal, err := EnsureCurrentMonths(userID, now)
+	if err != nil {
 		return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
 	}
-	list, err := loadAllowances(userID, now)
+	list, err := loadAllowances(userID, cal, now)
 	if err != nil {
 		return fail(c, err)
 	}
@@ -278,10 +279,11 @@ func GetInsightsHandler(c echo.Context) error {
 		return c.JSON(http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
 	}
 	now := time.Now()
-	if err := EnsureCurrentMonths(userID, now); err != nil {
+	cal, err := EnsureCurrentMonths(userID, now)
+	if err != nil {
 		return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
 	}
-	resp, err := loadInsights(userID, now)
+	resp, err := loadInsights(userID, cal, now)
 	if err != nil {
 		return fail(c, err)
 	}
@@ -289,8 +291,8 @@ func GetInsightsHandler(c echo.Context) error {
 }
 
 // loadInsights compares the current month with the finished ones before it.
-func loadInsights(userID string, now time.Time) (InsightsResponse, error) {
-	label := bs.Containing(now).Label()
+func loadInsights(userID string, cal bs.Calendar, now time.Time) (InsightsResponse, error) {
+	label := bs.Containing(cal, now).Label()
 	resp := InsightsResponse{Month: label, Anomalies: []Anomaly{}}
 
 	var months []struct {

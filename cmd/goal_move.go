@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"masanta-api/bs"
-	"masanta-api/db"
 
 	"github.com/labstack/echo/v4"
 )
@@ -22,7 +21,7 @@ type MoveGoalRequest struct {
 	Direction string  `json:"direction"` // "to_goal" | "to_account"
 }
 
-// MoveGoalMoneyHandler moves money between an account and a savings goal in the current Nepali month.
+// MoveGoalMoneyHandler moves money between an account and a savings goal in the current month.
 //
 // It is saved as an entry like any other, so the account, the goal and the month sheet change together and
 // the goal's history shows it. Net worth is unchanged by a move.
@@ -47,22 +46,21 @@ func MoveGoalMoneyHandler(c echo.Context) error {
 	}
 
 	now := time.Now()
-	if err := EnsureCurrentMonths(userID, now); err != nil {
+	if _, err := EnsureCurrentMonths(userID, now); err != nil {
 		return fail(c, err)
 	}
-	var month struct {
-		ID    string    `db:"id"`
-		Start time.Time `db:"start_date"`
-	}
-	if err := db.DB.Get(&month, `SELECT id, start_date FROM budget_months WHERE user_id = $1 AND name = $2`, userID, bs.Containing(now).Label()); err != nil {
-		return fail(c, err)
-	}
-
-	tx, err := db.DB.Beginx()
+	tx, cal, err := beginBudget(userID)
 	if err != nil {
 		return fail(c, err)
 	}
 	defer func() { _ = tx.Rollback() }()
+	var month struct {
+		ID    string    `db:"id"`
+		Start time.Time `db:"start_date"`
+	}
+	if err := tx.Get(&month, `SELECT id, start_date FROM budget_months WHERE user_id = $1 AND name = $2`, userID, bs.Containing(cal, now).Label()); err != nil {
+		return fail(c, err)
+	}
 
 	var acc struct {
 		Account  string  `db:"account"`

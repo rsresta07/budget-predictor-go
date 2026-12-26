@@ -2,6 +2,7 @@ package cashew
 
 import (
 	"database/sql"
+	"masanta-api/bs"
 	"math"
 	"os"
 	"path/filepath"
@@ -82,8 +83,8 @@ func TestBuildSeparatesSpendingFromEverythingElse(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r := d.Build(now)
-	if len(r.Months) != 1 || r.Months[0].BS.Label() != "Poush 2083" {
+	r := d.Build(bs.Nepali, now)
+	if len(r.Months) != 1 || r.Months[0].Month.Label() != "Poush 2083" {
 		t.Fatalf("months: %+v", r.Months)
 	}
 	m := r.Months[0]
@@ -133,7 +134,7 @@ func TestSuggestsSavingsAccounts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r := d.Build(now)
+	r := d.Build(bs.Nepali, now)
 	if len(r.SavingsAccounts) != 1 || r.SavingsAccounts[0] != "RD" {
 		t.Fatalf("savings accounts: %v", r.SavingsAccounts)
 	}
@@ -169,7 +170,7 @@ func TestGoalsLoansAndTransfersArrive(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r := d.Build(now)
+	r := d.Build(bs.Nepali, now)
 	m, g := r.Months[0], r.Goals[0]
 	if g.Collected != 1250 || len(g.Places) != 1 || g.Places[0] != (Row{"Cash", 1250}) || amount(m.Deposits, "Emergency") != 1250 {
 		t.Fatalf("goal %+v deposits %+v", g, m.Deposits)
@@ -208,8 +209,8 @@ func TestMonthsFollowNepalTime(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r := d.Build(at.AddDate(0, 0, 5).In(npt))
-	if got := r.Months[0].BS.Label(); got != "Poush 2083" {
+	r := d.Build(bs.Nepali, at.AddDate(0, 0, 5).In(npt))
+	if got := r.Months[0].Month.Label(); got != "Poush 2083" {
 		t.Fatalf("got %s", got)
 	}
 }
@@ -242,7 +243,7 @@ func TestRealBackup(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r := d.Build(time.Now().In(npt))
+	r := d.Build(bs.Nepali, time.Now().In(npt))
 	for _, m := range r.Months {
 		left, free := m.Start, 0.0
 		for _, x := range m.Incomes {
@@ -255,9 +256,9 @@ func TestRealBackup(t *testing.T) {
 		for _, a := range m.Accounts {
 			free += a.Amount
 		}
-		t.Logf("%-14s start %8.0f in %7.0f spent %7.0f saved %7.0f left %8.2f", m.BS.Label(), m.Start, sum(m.Incomes), sum(m.Expenses), sum(m.Deposits), left)
+		t.Logf("%-14s start %8.0f in %7.0f spent %7.0f saved %7.0f left %8.2f", m.Month.Label(), m.Start, sum(m.Incomes), sum(m.Expenses), sum(m.Deposits), left)
 		if math.Abs(left-free) > 0.05 {
-			t.Errorf("%s: left %.2f but accounts hold %.2f", m.BS.Label(), left, free)
+			t.Errorf("%s: left %.2f but accounts hold %.2f", m.Month.Label(), left, free)
 		}
 	}
 	last := r.Months[len(r.Months)-1]
@@ -283,4 +284,25 @@ func sum(rs []Row) (s float64) {
 		s += r.Amount
 	}
 	return
+}
+
+func TestBuildFollowsTheCalendar(t *testing.T) {
+	now := time.Date(2026, 12, 24, 12, 0, 0, 0, npt)
+	d, err := Read(fixture(t,
+		add("1", "Pay", 30000, "3", "", "b", time.Date(2026, 11, 30, 9, 0, 0, 0, npt), ""), // both in Mangsir
+		add("2", "Lunch", -500, "1", "", "b", time.Date(2026, 12, 2, 9, 0, 0, 0, npt), ""),
+	), npt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := d.Build(bs.English, now)
+	if r.Calendar != bs.English || len(r.Months) != 2 || r.Months[0].Month.Label() != "November 2026" || r.Months[1].Month.Label() != "December 2026" {
+		t.Fatalf("months: %+v", r.Months)
+	}
+	if amount(r.Months[0].Incomes, "Income") != 30000 || amount(r.Months[1].Expenses, "Dining") != 500 || r.Months[1].Start != 30000 {
+		t.Fatalf("months: %+v", r.Months)
+	}
+	if n := len(d.Build(bs.Nepali, now).Months); n != 1 {
+		t.Fatalf("%d Nepali months", n)
+	}
 }

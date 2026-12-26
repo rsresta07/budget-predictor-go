@@ -11,12 +11,12 @@ Web side: [planner.md](https://github.com/rsresta07/masanta-ui/blob/main/docs/pl
 | Method | Path | Handler | Notes |
 |---|---|---|---|
 | GET | `/budget/recurring` | `GetRecurringHandler` | Paged, next due first. `summary`: `{monthly_expense, yearly_expense, monthly_income}` |
-| POST | `/budget/recurring` | `CreateRecurringHandler` | Also added to the current month at once. 409 when it exists |
+| POST | `/budget/recurring` | `CreateRecurringHandler` | Also added to the current month at once. 409 when it exists, or when `calendar` is not the budget's |
 | DELETE | `/budget/recurring/:id` | `DeleteRecurringHandler` | Months it was added to keep it |
 | GET | `/budget/allowances` | `GetAllowancesHandler` | Paged. `summary`: `{over_count, near_count}` |
 | PUT | `/budget/allowances` | `SetAllowanceHandler` | `{category, amount, rollover}` |
 | DELETE | `/budget/allowances?category=` | `DeleteAllowanceHandler` | |
-| POST | `/budget/planned` | `CreatePlannedHandler` | `{name, category, bucket, amount, bs_year, bs_month}` |
+| POST | `/budget/planned` | `CreatePlannedHandler` | `{calendar, name, category, bucket, amount, bs_year, bs_month}`. 409 when `calendar` is not the budget's |
 | DELETE | `/budget/planned/:id` | `DeletePlannedHandler` | Only while not paid |
 | POST | `/budget/planned/:id/paid` | `PayPlannedHandler` | `{amount, date, account}`. Saves the entry |
 | GET | `/budget/debts` | `GetDebtsHandler` | Paged, largest first |
@@ -34,7 +34,7 @@ Web side: [planner.md](https://github.com/rsresta07/masanta-ui/blob/main/docs/pl
 
 ## 2. How each one works
 
-**Bills and pay that repeat** are weekly, monthly, every 3 months or yearly, by the Nepali calendar. Each new month gets the full amount at its start: weekly ones once per weekday in it, the last two only in months they are due. A day past the end of a month means its last day.
+**Bills and pay that repeat** are weekly, monthly, every 3 months or yearly, by the calendar of the budget. `due_day` and `due_month` are counted in it too. Each new month gets the full amount at its start: weekly ones once per weekday in it, the last two only in months they are due. A day past the end of a month means its last day.
 
 **Limits** are the most to spend on a category in a month. With `rollover`, unspent money moves on from the month the limit was made; overspending is never carried. "Near" is 80%.
 

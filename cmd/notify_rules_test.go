@@ -16,14 +16,14 @@ func TestBillReminder(t *testing.T) {
 		day   int
 		title string
 	}{{7, ""}, {8, "Rent is due in 2 days"}, {9, "Rent is due tomorrow"}, {10, "Rent is due today"}, {11, ""}} {
-		got, ok := billReminder("u", rent, at(c.day))
+		got, ok := billReminder("u", rent, bs.Nepali, at(c.day))
 		if ok != (c.title != "") || got.Message.Title != c.title {
 			t.Errorf("day %d: %q", c.day, got.Message.Title)
 		}
 	}
-	early, _ := billReminder("u", rent, at(8))
-	late, _ := billReminder("u", rent, at(9))
-	today, _ := billReminder("u", rent, at(10))
+	early, _ := billReminder("u", rent, bs.Nepali, at(8))
+	late, _ := billReminder("u", rent, bs.Nepali, at(9))
+	today, _ := billReminder("u", rent, bs.Nepali, at(10))
 	if early.Key != late.Key || early.Key == today.Key {
 		t.Errorf("keys: %q %q %q", early.Key, late.Key, today.Key)
 	}

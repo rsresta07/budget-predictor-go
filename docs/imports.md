@@ -24,7 +24,7 @@ The two `/import` routes always fill your own budget, also inside a shared one.
 
 ## 2. Cashew
 
-Cashew has no API. Its Settings, Export gives a data file (`.sql` or `.sqlite`) that is a plain SQLite database. The upload is kept in a private temporary file, opened read-only and removed. [cashew/read.go](../cashew/read.go) also reads files of older Cashew versions, and [cashew/build.go](../cashew/build.go) turns the list into Nepali months:
+Cashew has no API. Its Settings, Export gives a data file (`.sql` or `.sqlite`) that is a plain SQLite database. The upload is kept in a private temporary file, opened read-only and removed. [cashew/read.go](../cashew/read.go) also reads files of older Cashew versions, and [cashew/build.go](../cashew/build.go) turns the list into the months of your budget, Nepali or English:
 
 - Transfers and balance corrections are neither spending nor income.
 - Loans are lines of their own. A settled loan is only listed.
@@ -46,7 +46,7 @@ Cashew has no API. Its Settings, Export gives a data file (`.sql` or `.sqlite`) 
 
 ## 3. Excel workbook
 
-Each sheet named like a Nepali month becomes that month; a sheet without a year is the latest such month that has begun. Months that exist are updated line by line, and goals from the plan sheet are added or updated.
+Each sheet named like a Nepali month becomes that month; a sheet without a year is the latest such month that has begun. Months that exist are updated line by line, and goals from the plan sheet are added or updated. A budget with English months refuses the workbook.
 
 ---
 

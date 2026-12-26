@@ -20,7 +20,7 @@ import (
 const futureBucketName = "Future You"
 
 // moveGoal changes a savings goal's collected amount by delta (never below zero) and records
-// the movement in the ledger against a Nepali month, so the goal has a history. A name with no
+// the movement in the ledger against a month, so the goal has a history. A name with no
 // goal is not an error: only goals named like the expense are touched. account is where the money came from
 // or went to, if known: it is where the goal's money is kept.
 func moveGoal(tx *sqlx.Tx, userID, name string, monthStart time.Time, delta float64, kind, account string) error {
@@ -163,9 +163,9 @@ func monthStartOf(q sqlx.Queryer, monthID string) (time.Time, error) {
 	return start, err
 }
 
-// monthStartFor is the first day of the Nepali month containing now.
-func monthStartFor(now time.Time) time.Time {
-	start, _ := bs.Containing(now).Range()
+// monthStartFor is the first day of the month containing now.
+func monthStartFor(cal bs.Calendar, now time.Time) time.Time {
+	start, _ := bs.Containing(cal, now).Range()
 	return start
 }
 

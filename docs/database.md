@@ -24,10 +24,10 @@ Every table about money belongs to a user, directly or through its month, and is
 
 | Table | Holds | Worth knowing |
 |---|---|---|
-| `users` | Google account: `email`, `google_sub`, `name`, `picture` | `password_hash` and `budget_start_day` are left from older versions and unused |
+| `users` | Google account: `email`, `google_sub`, `name`, `picture`; `budget_calendar` | `budget_calendar` is `nepali` or `english`, for the budget this person owns. The row is locked while months change. `password_hash` and `budget_start_day` are left from older versions and unused |
 | `user_settings` | `backup_enabled`, `last_backup_at` | No row means backups are on |
 | `household_members` | `owner_id` shares with `member_id` | |
-| `budget_months` | One Nepali month: dates, `starting_balance`, `total_net_income`, `budget`, three percentages, `lent` | One per `name` and user. `source = 'cashew'` while it is exactly as the last import wrote it |
+| `budget_months` | One month, Nepali or English: dates, `starting_balance`, `total_net_income`, `budget`, three percentages, `lent` | One per `name` and user. `source = 'cashew'` while it is exactly as the last import wrote it |
 | `month_incomes` | Income by source | Adds up to `total_net_income` |
 | `month_expenses` | Amount per category and bucket | A `Future You` line is savings and may be below 0 |
 | `month_accounts` | Balance per account, in its `currency` | Goal money is not in it |
@@ -37,7 +37,7 @@ Every table about money belongs to a user, directly or through its month, and is
 | `savings_plans` | Goals: `target_amount`, `collected_total`, `target_date` | |
 | `savings_ledger` | Every movement of a goal, by month | Net worth in the past comes from it |
 | `goal_places` | NPR of each goal in each account | On top of `month_accounts.amount` |
-| `recurring_items` | Bills and pay that repeat | `due_day` is a weekday (0 = Sunday) for weekly ones |
+| `recurring_items` | Bills and pay that repeat | `due_day` is a weekday (0 = Sunday) for weekly ones, else a day in the calendar of the budget; `due_month` likewise |
 | `category_allowances` | Limit per category, `rollover` | `created_at` decides from when unspent money carries over |
 | `planned_costs` | One-time costs, by month | `entry_id` is the entry that paid it |
 | `debts`, `debt_balances` | What you owe, now and per month | |
@@ -70,6 +70,7 @@ Every table about money belongs to a user, directly or through its month, and is
 | [00016](../migration/00016_planned_costs.sql) | `planned_costs` |
 | [00017](../migration/00017_notifications.sql) | Notification tables |
 | [00018](../migration/00018_goal_places_loans.sql) | Lent and borrowed, `transactions.goal`, `goal_places` |
+| [00019](../migration/00019_budget_calendar.sql) | `users.budget_calendar` |
 
 ---
 

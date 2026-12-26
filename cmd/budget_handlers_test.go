@@ -37,7 +37,7 @@ func TestMonthForRowLegacyNames(t *testing.T) {
 		{"Poush", day(2026, 12, 15), day(2027, 1, 14), "Poush 2083"}, // year inferred from dates
 	}
 	for _, tc := range cases {
-		got := monthForRow(monthRow{Name: tc.name, StartDate: tc.start, EndDate: tc.end}).Label()
+		got := monthForRow(bs.Nepali, monthRow{Name: tc.name, StartDate: tc.start, EndDate: tc.end}).Label()
 		if got != tc.want {
 			t.Errorf("%q -> %q, want %q", tc.name, got, tc.want)
 		}
@@ -46,7 +46,7 @@ func TestMonthForRowLegacyNames(t *testing.T) {
 
 func TestNepaliMonthToDates(t *testing.T) {
 	now := day(2026, 12, 5) // Mangsir 2083
-	fallback := bs.Containing(now)
+	fallback := bs.Containing(bs.Nepali, now)
 
 	label, s, e := nepaliMonthToDates("Asaar 2083", now, fallback)
 	if label != "Ashadh 2083" || s != day(2026, 6, 15) || e != day(2026, 7, 16) {

@@ -12,7 +12,7 @@ Authoritative rules for the Go REST API.
 | HTTP Framework | Echo v4 (`github.com/labstack/echo/v4`) |
 | Database | PostgreSQL via `sqlx` (`github.com/jmoiron/sqlx`) + `lib/pq` |
 | Auth | Google sign-in only (`cmd/google_auth.go`, ID token checked against Google's keys); session is a JWT (`github.com/golang-jwt/jwt/v5`) in an HttpOnly `token` cookie |
-| Packages | `cmd/` handlers, `bs/` Nepali (Bikram Sambat) calendar, `cashew/` Cashew file reader, `db/` connection & seeding, `migration/` embedded goose files, `nlp/` categorization, `notify/` push notifications, `xlsx/` parser, predictor & outlook |
+| Packages | `cmd/` handlers, `bs/` Nepali (Bikram Sambat) and English calendar, `cashew/` Cashew file reader, `db/` connection & seeding, `migration/` embedded goose files, `nlp/` categorization, `notify/` push notifications, `xlsx/` parser, predictor & outlook |
 | Config | `.env` loaded by `loadEnvFile()` in `env.go`; template at `.env.example` |
 
 ---
@@ -27,7 +27,7 @@ Authoritative rules for the Go REST API.
 - **B-3** Test `xlsx/` changes against `../Budget Tracking.xlsx`: `go test -v ./xlsx/...`.
 - **B-4** Never hardcode secrets. Config comes from the environment (`.env` locally, the host's settings in production) and every name is listed in `.env.example`: `PORT`, `TZ`, `RATE_LIMIT_PER_REQUEST`, `DB_HOST`, `DB_PORT`, `DB_USER`, `DB_PASSWORD`, `DB_NAME`, `JWT_SECRET`, `GOOGLE_CLIENT_ID`, and for notifications `FIREBASE_SERVICE_ACCOUNT` (secret), `FIREBASE_WEB_API_KEY`, `FIREBASE_WEB_APP_ID`, `FIREBASE_WEB_VAPID_KEY`. Optional and left out of the template: `DB_SSLMODE` (TLS is required unless the host is this machine), `ALLOWED_ORIGINS`, `BACKUP_DIR`. The Google client secret is not used; never ask for or store it.
 - **B-5** Fatal startup if `DB_HOST`, `DB_USER`, `DB_NAME` or `JWT_SECRET` is missing. No silent fallback to hardcoded values.
-- **B-6** A budget runs by real calendar months, Nepali (BS, 29–32 days) or English, one choice per budget, as decided in `docs/adr/0002-nepali-or-english-months.md`. **Only Nepali is built so far:** until step 3 of that ADR is done, refuse English months (`otherCalendar`) and never rename or re-date one (`bs.IsEnglish`), because its totals belong to its own dates. Months are derived only from the `bs` package. A month's `name` is always the canonical label `<Month> <year>` (e.g. `Mangsir 2083`) and its dates are `bs.Month.Range()`. `EnsureCurrentMonths` (`cmd/month_sync.go`) auto-creates every month up to the current one and carries over the previous month's closing balance, budget, bucket split and account balances. Never add a start-day setting (a month that begins on a day of choice), and never accept a free-text month name or dates from the client. `users.budget_start_day` is legacy and unused.
+- **B-6** A budget runs by real calendar months, Nepali (BS, 29–32 days) or English, one choice per budget, as decided in `docs/adr/0002-nepali-or-english-months.md`. The choice is `users.budget_calendar`, on the owner's row. Never assume one: whatever writes to a month, or keeps something by month, starts with `beginBudget` (`cmd/calendar.go`), which holds that row and says which calendar it is; `bs.Containing` asks for it. A request with month numbers or due days says its `calendar` (missing means Nepali) and gets 409 when it is the other one. Only `changeCalendar` (`cmd/calendar_change.go`) and a replacing restore change it. A new column that holds a month start, a due day or an amount per month must be moved there too, and in the phone's `data/calendar.ts`; the shared budgets in `cmd/testdata/calendar-cases.json` come from the phone's `tests/makeCalendarCases.ts` and prove both give the same. Months are derived only from the `bs` package. A month's `name` is always the canonical label `<Month> <year>` (e.g. `Mangsir 2083`, `December 2026`) and its dates are `bs.Month.Range()`. `EnsureCurrentMonths` (`cmd/month_sync.go`) auto-creates every month up to the current one and carries over the previous month's closing balance, budget, bucket split and account balances. Never add a start-day setting (a month that begins on a day of choice), and never accept a free-text month name or dates from the client. `users.budget_start_day` is legacy and unused.
 - **B-7** Verify every change with `go vet ./... && go test ./... && go build ./...` from `masanta-api/`.
 - **B-8** Any handler that rewrites child rows (`month_incomes`, `month_expenses`, `month_accounts`) must first prove the parent month belongs to the JWT user (e.g. check `RowsAffected` of the scoped `UPDATE`) and propagate every SQL error; never discard `tx.Exec` errors.
 - **B-9** Changes to `bs/` month-length data must be cross-checked against an independent BS converter for every month start; `go test ./bs/...` must pass.
@@ -43,7 +43,7 @@ Authoritative rules for the Go REST API.
 - **B-23** Goal money sits on top of `month_accounts.amount`. `goal_places` says which account holds how much of each goal, and only `moveGoal`, `shiftGoal` and `settleGoal` change it; the running month's accounts carry it as `in_goals`. Where a goal's money came from (`sources`) is worked out from its entries, never stored. Money with no account written down is reported with an empty account, never guessed.
 - **B-24** Loans are entries of kind `lent` or `borrowed` with the person as the name and a negative amount for money given back. They are neither spending nor income: `budget_months.lent` holds the net amount so Left stays right, and `GET /loans` lists what is open. Nobody can give back more than they got.
 - **B-18** Migrations in `migration/` are embedded and applied at startup. Only add new numbered files, never edit an applied one, and keep them additive.
-- **B-19** Time of year: `seasonalFactor` needs the same month in both of the last two years, on today's scale and standing out the same way. Dashain and Tihar move between Ashwin and Kartik, so they come from `bs.Month.Festival()` and never from "same month last year". When the official calendar for a year is out, correct `festivalDays`; the test checks the dates against the moon.
+- **B-19** Time of year: `seasonalFactor` needs the same month in both of the last two years, on today's scale and standing out the same way. Dashain and Tihar move between Ashwin and Kartik (October and November), so they come from `bs.Month.Festival()` and never from "same month last year". When the official calendar for a year is out, correct `festivalDays`; the test checks the dates against the moon.
 - **B-20** Planned one-time costs (`cmd/planned.go`, table `planned_costs`): counted in full in their month until paid, kept back from `safe_to_spend`, and left out of what is usual once paid. A plan is open while its `entry_id` entry is missing or deleted, so deleting the entry brings it back. After its month it is `overdue` and not counted. Savings cannot be planned here; use goals.
 - **B-21** Notifications: `notify/` holds devices, queue and sending; `cmd/notify_rules.go` decides what to send. Without all four `FIREBASE_*` values the service is off: nothing is queued and the routes answer 503. A rule only reads, and every candidate has a `Key` that stays the same between runs and names the thing and its date, so it goes out once. Never put amounts in a notification: it shows on lock screens and passes through Google. Never log a device token or the service account. A new kind goes in `notifyCategories` and in the web app's `KINDS` and `ICONS`.
 - **B-22** `account_prefs.savings` marks an account as savings. It moves no money: stored balances, carry-over and net worth keep the full amount. Money to spend is always `starting_balance - set_aside_start`, money left is `closing_balance - set_aside`, and the change between the two counts as saved (`setAside`, `cmd/accounts.go`). Anything new that offers money for spending must leave these accounts out.
@@ -55,10 +55,10 @@ Authoritative rules for the Go REST API.
 
 | Table | Description |
 |---|---|
-| `users` | Google account — `email`, name, picture, Google id. `password_hash` is legacy and unused |
+| `users` | Google account — `email`, name, picture, Google id, and `budget_calendar`: `nepali` or `english` (B-6). `password_hash` is legacy and unused |
 | `categories` | Per-user categories with `icon` (emoji), `color` and `bucket` |
 | `transactions` | Every entry: `kind` (expense, income, transfer, lent, borrowed), category, `account`, `to_account`, `note`, `bucket`, `goal`, `linked` |
-| `budget_months` | Nepali monthly sheet — canonical BS name, calendar dates, starting (carried-over) balance, income, budget, goal bucket %, `lent` (net money lent out) |
+| `budget_months` | Monthly sheet, Nepali or English: canonical name, calendar dates, starting (carried-over) balance, income, budget, goal bucket %, `lent` (net money lent out) |
 | `month_expenses` | Category expense rows per month per bucket |
 | `month_accounts` | Per-account wallet/bank balance per month, held in `currency` (default `NPR`) |
 | `goal_places` | NPR of each goal held in each account, on top of the account's own balance (B-23) |
@@ -66,14 +66,14 @@ Authoritative rules for the Go REST API.
 | `exchange_rates` | NPR per one unit of each currency, global (not per user); refreshed from NRB by `ensureRates` when older than 12 h |
 | `recurring_items` | Per-user rules (expense with bucket, or income) with `frequency`/`due_day`/`due_month`; `postingAmount` decides what each new month gets (weekly = amount × weekday count; quarterly/yearly only in due months) |
 | `category_allowances` | Per-user monthly limit per category; `rollover` carries unspent money forward from the month the limit was created (never carries overspend) |
-| `debts` / `debt_balances` | Loans and their balance per Nepali month; liabilities for a month = latest `debt_balances` row at or before the month start |
+| `debts` / `debt_balances` | Loans and their balance per month; liabilities for a month = latest `debt_balances` row at or before the month start |
 | `spend_tags` | Tagged spend entries (`#dashain`) totalled across categories and months |
-| `savings_ledger` | Every movement of a goal (`deposit` from a month save, `recurring`, `manual` edit, `backfill`) against a Nepali month start; a month's goal total = today's `collected_total` minus movements after it (`savingsAt`) |
+| `savings_ledger` | Every movement of a goal (`deposit` from a month save, `recurring`, `manual` edit, `backfill`) against a month start; a month's goal total = today's `collected_total` minus movements after it (`savingsAt`) |
 | `household_members` | `owner_id` shares their budget with `member_id` (existing accounts only) |
 | `entry_log` | Who changed which category/bucket in a month and by how much (`actor_id`, `delta`) |
 | `user_settings` | Per-user switches: `backup_enabled`, `last_backup_at` |
 | `push_tokens` | One device per row that turned notifications on; belongs to whoever signed in there last |
 | `notifications` / `notification_deliveries` | The list under the bell and the sending queue (`dedupe_key`, `status`) / what happened per device |
 | `notification_prefs` | Kinds of notification a person switched off |
-| `planned_costs` | One-time costs expected in a Nepali month (`month_start`); `entry_id` is the entry that paid it |
+| `planned_costs` | One-time costs expected in a month (`month_start`); `entry_id` is the entry that paid it |
 | `savings_plans` | Goal items — target, collected, type, remarks |

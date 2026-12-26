@@ -1,6 +1,6 @@
 # masanta-api
 
-The server behind [Masanta](https://github.com/rsresta07/masanta-ui), a budget app for Nepali months that predicts what this month and the next will cost. *Masanta* (मसान्त) means the end of the month.
+The server behind [Masanta](https://github.com/rsresta07/masanta-ui), a budget app for Nepali or English months that predicts what this month and the next will cost. *Masanta* (मसान्त) means the end of the month.
 
 A REST API in Go. It keeps the budget, works out the forecast, imports from Cashew, Excel and bank statements, and sends reminders. The [phone app](https://github.com/rsresta07/masanta-app) works offline and never calls it.
 
@@ -37,7 +37,7 @@ Read from the environment, then from `.env`. Never commit `.env`.
 | `JWT_SECRET` | none, **required** | Signs sessions. Long and random; changing it signs everyone out |
 | `GOOGLE_CLIENT_ID` | empty | Without it nobody can sign in |
 | `PORT` | `8080` | |
-| `TZ` | `Asia/Kathmandu` | When a day and a Nepali month begin |
+| `TZ` | `Asia/Kathmandu` | When a day and a month begin |
 | `RATE_LIMIT_PER_REQUEST` | `10` | Requests a second for one person; `0` turns general limits off |
 | `ALLOWED_ORIGINS` | `http://localhost:3000,http://127.0.0.1:3000` | Only when a browser calls the API directly |
 | `BACKUP_DIR` | `backups` | Where automatic backups go |
@@ -53,7 +53,7 @@ Read from the environment, then from `.env`. Never commit `.env`.
 ├── main.go                # Settings, routes, middleware, start
 ├── env.go                 # .env and the database address
 ├── cmd/                   # HTTP handlers and the budget rules
-├── bs/                    # Nepali (Bikram Sambat) calendar and festival days
+├── bs/                    # Nepali (Bikram Sambat) and English calendar, festival days
 ├── xlsx/                  # Reads the Excel workbook, and holds the forecast
 ├── cashew/                # Reads Cashew's export file
 ├── nlp/                   # Guesses a category for bank statement lines
@@ -71,7 +71,7 @@ Read from the environment, then from `.env`. Never commit `.env`.
 | [API basics](./docs/api-basics.md) | Sessions, shared budgets, lists, errors, rate limits |
 | [Database](./docs/database.md) | Every table, and how migrations run |
 | [Sign-in and shared budgets](./docs/sign-in-and-sharing.md) | Google sign-in, sessions, sharing a budget |
-| [Months and budget](./docs/months-and-budget.md) | Nepali months, carry-over, needs, wants and savings |
+| [Months and budget](./docs/months-and-budget.md) | Nepali or English months, carry-over, needs, wants and savings |
 | [Entries and categories](./docs/entries-and-categories.md) | Spending, income, transfers, loans, categories |
 | [Goals and accounts](./docs/goals-and-accounts.md) | Savings goals, savings accounts, currencies |
 | [Forecast](./docs/forecast.md) | How this month and next month are predicted |
@@ -81,7 +81,7 @@ Read from the environment, then from `.env`. Never commit `.env`.
 | [Notifications](./docs/notifications.md) | Rules, queue, devices |
 | [Deploy](./docs/deploy.md) | Putting it online for free |
 | [ADR 1: Rate limiting](./docs/adr/0001-rate-limiting.md) | Why the limits are what they are |
-| [ADR 2: Nepali or English months](./docs/adr/0002-nepali-or-english-months.md) | The same choice as in the phone app: decided, only the first step is built |
+| [ADR 2: Nepali or English months](./docs/adr/0002-nepali-or-english-months.md) | Why the choice belongs to a budget, and why changing it converts the months |
 
 How to write these: [DOCS.md](./DOCS.md). Rules for changing the code: [AGENTS.md](./AGENTS.md).
 

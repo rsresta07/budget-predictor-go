@@ -138,3 +138,31 @@ func TestPlannedCostIsAddedOnceAndNeverRepeats(t *testing.T) {
 		t.Fatalf("a plan counts without history too: %v", p.PredictedTotalExpense)
 	}
 }
+
+// The same money must give the same forecast whatever the months are called.
+func TestEnglishMonthsForecastLikeNepaliOnes(t *testing.T) {
+	cost := func(i int) map[string]float64 {
+		m := map[string]float64{"Food": 20000 + float64(i%3)*500}
+		if i%12 == 9 {
+			m["Heating"] = 6000
+		} else {
+			m["Heating"] = 2000
+		}
+		return m
+	}
+	nepali, english := run(2081, 33, cost), run(2081, 33, cost)
+	for i := range english.Months {
+		idx, _ := monthIndexOf(english.Months[i].Month)
+		english.Months[i].Month = englishCycle[idx] + " " + strconv.Itoa(yearOf(english.Months[i].Month)-57)
+	}
+	a, b := Predict(nepali, Options{}), Predict(english, Options{})
+	if a.NextMonth != "Magh 2083" || b.NextMonth != "October 2026" {
+		t.Fatalf("next: %q %q", a.NextMonth, b.NextMonth)
+	}
+	if x, y := predicted(a, "Heating"), predicted(b, "Heating"); x.SeasonalFactor == 0 || math.Abs(x.SeasonalFactor-y.SeasonalFactor) > 0.001 || math.Abs(x.PredictedAmount-y.PredictedAmount) > 0.02 {
+		t.Fatalf("%+v\n%+v", x, y)
+	}
+	if next := inferNextMonth("December 2026"); next != "January 2027" {
+		t.Fatalf("after December: %q", next)
+	}
+}

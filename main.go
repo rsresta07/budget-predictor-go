@@ -19,7 +19,7 @@ import (
 
 func main() {
 	loadEnvFile(".env")
-	// Nepali months turn over at midnight in Nepal, wherever the server runs (most hosts use UTC).
+	// Months turn over at midnight in Nepal, wherever the server runs (most hosts use UTC).
 	tz := os.Getenv("TZ")
 	if tz == "" {
 		tz = "Asia/Kathmandu"
@@ -149,6 +149,7 @@ func main() {
 	budgetGroup.PUT("/months/:id", cmd.UpdateBudgetMonthHandler)
 	budgetGroup.POST("/months/:id/carry-over", cmd.SyncCarryOverHandler)
 	budgetGroup.GET("/calendar", cmd.GetBudgetCalendarHandler)
+	budgetGroup.PUT("/calendar", cmd.SetCalendarHandler, cmd.PerHour(10))
 	budgetGroup.GET("/recurring", cmd.GetRecurringHandler)
 	budgetGroup.POST("/recurring", cmd.CreateRecurringHandler)
 	budgetGroup.DELETE("/recurring/:id", cmd.DeleteRecurringHandler)

@@ -23,7 +23,7 @@ import (
 const maxCashewBytes = 50 << 20
 
 // readCashewUpload stores the upload in a private temp file (SQLite needs a path), reads it and removes it.
-func readCashewUpload(c echo.Context) (*cashew.Result, int, error) {
+func readCashewUpload(c echo.Context, cal bs.Calendar) (*cashew.Result, int, error) {
 	file, err := c.FormFile("file")
 	if err != nil {
 		return nil, 0, errors.New("choose a Cashew backup file first")
@@ -49,7 +49,7 @@ func readCashewUpload(c echo.Context) (*cashew.Result, int, error) {
 	if err != nil {
 		return nil, 0, err
 	}
-	res := data.Build(time.Now())
+	res := data.Build(cal, time.Now())
 	if len(res.Months) == 0 {
 		return nil, 0, errors.New("this Cashew backup has no paid transactions to import")
 	}
@@ -195,12 +195,13 @@ func PreviewCashewHandler(c echo.Context) error {
 	if !ok {
 		return nil
 	}
-	res, schema, err := readCashewUpload(c)
+	cal, err := EnsureCurrentMonths(userID, time.Now())
+	if err != nil {
+		return fail(c, err)
+	}
+	res, schema, err := readCashewUpload(c, cal)
 	if err != nil {
 		return bad(c, err.Error())
-	}
-	if err := EnsureCurrentMonths(userID, time.Now()); err != nil {
-		return fail(c, err)
 	}
 	have, err := existingMonths(db.DB, userID)
 	if err != nil {
@@ -231,7 +232,7 @@ func PreviewCashewHandler(c echo.Context) error {
 				recent[e.Name] += e.Amount
 			}
 		}
-		cm := cashewMonth{Name: m.BS.Label(), Income: sumRows(m.Incomes), Spent: spent, Saved: sumRows(m.Deposits), InApp: have[m.BS.Label()].Filled && !have[m.BS.Label()].Imported}
+		cm := cashewMonth{Name: m.Month.Label(), Income: sumRows(m.Incomes), Spent: spent, Saved: sumRows(m.Deposits), InApp: have[m.Month.Label()].Filled && !have[m.Month.Label()].Imported}
 		if cm.Income > 0 || cm.Spent > 0 || cm.Saved > 0 {
 			p.Months = append(p.Months, cm)
 		}
@@ -342,12 +343,13 @@ func ImportCashewHandler(c echo.Context) error {
 			return bad(c, "unknown bucket: "+b)
 		}
 	}
-	res, _, err := readCashewUpload(c)
+	cal, err := EnsureCurrentMonths(userID, time.Now())
+	if err != nil {
+		return fail(c, err)
+	}
+	res, _, err := readCashewUpload(c, cal)
 	if err != nil {
 		return bad(c, err.Error())
-	}
-	if err := EnsureCurrentMonths(userID, time.Now()); err != nil {
-		return fail(c, err)
 	}
 	known, err := knownBuckets(userID)
 	if err != nil {
@@ -369,11 +371,14 @@ func ImportCashewHandler(c echo.Context) error {
 		return guessBucket(cat)
 	}
 
-	tx, err := db.DB.Beginx()
+	tx, now, err := beginBudget(userID)
 	if err != nil {
 		return fail(c, err)
 	}
 	defer func() { _ = tx.Rollback() }()
+	if now != cal {
+		return otherCalendar(c, now)
+	}
 	counts, err := importCashew(tx, userID, res, opt, bucketOf)
 	if err != nil {
 		return fail(c, err)
@@ -403,7 +408,7 @@ func importCashew(tx *sqlx.Tx, userID string, res *cashew.Result, opt cashewOpti
 
 	written := map[string]bool{}
 	for _, m := range res.Months {
-		old, exists := have[m.BS.Label()]
+		old, exists := have[m.Month.Label()]
 		blank := len(m.Incomes)+len(m.Expenses)+len(m.Deposits) == 0
 		if exists && ((blank && !old.Imported) || (old.Filled && !replace && !old.Imported)) {
 			if old.Filled && !blank {
@@ -425,14 +430,14 @@ func importCashew(tx *sqlx.Tx, userID string, res *cashew.Result, opt cashewOpti
 				}
 			}
 		} else {
-			start, end := m.BS.Range()
+			start, end := m.Month.Range()
 			if err := tx.Get(&id, `INSERT INTO budget_months (user_id, name, start_date, end_date, starting_balance, total_net_income, budget, goal_fundamentals_pct, goal_fun_pct, goal_future_pct, lent, source)
 				VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'cashew') RETURNING id`,
-				userID, m.BS.Label(), start.Format(dateLayout), end.Format(dateLayout), m.Start, income, m.Budget, pct.Fund, pct.Fun, pct.Future, m.Lent); err != nil {
+				userID, m.Month.Label(), start.Format(dateLayout), end.Format(dateLayout), m.Start, income, m.Budget, pct.Fund, pct.Fun, pct.Future, m.Lent); err != nil {
 				return n, err
 			}
 		}
-		written[m.BS.Label()] = true
+		written[m.Month.Label()] = true
 		if old.Filled {
 			n.MonthsReplaced++
 		} else if !blank {
@@ -454,8 +459,9 @@ func importCashew(tx *sqlx.Tx, userID string, res *cashew.Result, opt cashewOpti
 	}
 
 	if opt.Goals {
+		current := bs.Containing(res.Calendar, time.Now()).Label()
 		for _, g := range res.Goals {
-			done, err := importCashewGoal(tx, userID, g, replace || written[bs.Containing(time.Now()).Label()] && have[bs.Containing(time.Now()).Label()].Imported)
+			done, err := importCashewGoal(tx, userID, g, replace || written[current] && have[current].Imported)
 			if err != nil {
 				return n, err
 			}
@@ -466,7 +472,7 @@ func importCashew(tx *sqlx.Tx, userID string, res *cashew.Result, opt cashewOpti
 	}
 	if opt.Recurring {
 		for _, r := range res.Recurring {
-			it := recurringFromCashew(r, bucketOf)
+			it := recurringFromCashew(res.Calendar, r, bucketOf)
 			if msg := it.normalise(); msg != "" {
 				continue
 			}
@@ -586,8 +592,8 @@ func importCashewGoal(tx *sqlx.Tx, userID string, g cashew.Goal, replace bool) (
 	return true, nil
 }
 
-func recurringFromCashew(r cashew.Recurring, bucketOf func(string) string) RecurringItem {
-	m := bs.Containing(r.Next)
+func recurringFromCashew(cal bs.Calendar, r cashew.Recurring, bucketOf func(string) string) RecurringItem {
+	m := bs.Containing(cal, r.Next)
 	start, _ := m.Range()
 	it := RecurringItem{Kind: ruleKind(r), Name: r.Name, Amount: r.Amount, Frequency: r.Frequency}
 	if !r.Income {
@@ -613,8 +619,8 @@ func importCashewTransactions(tx *sqlx.Tx, userID string, res *cashew.Result, wr
 	income := map[string]bool{}
 	var from, to []string // the written months, to clear what was entered here for them
 	for _, m := range res.Months {
-		if written[m.BS.Label()] {
-			start, end := m.BS.Range()
+		if written[m.Month.Label()] {
+			start, end := m.Month.Range()
 			from, to = append(from, start.Format(dateLayout)), append(to, end.Format(dateLayout))
 		}
 	}
@@ -628,7 +634,7 @@ func importCashewTransactions(tx *sqlx.Tx, userID string, res *cashew.Result, wr
 		case t.Kind == "expense":
 			bucket = bucketOf(t.Category)
 		}
-		inFile := written[bs.Containing(t.Date).Label()]
+		inFile := written[bs.Containing(res.Calendar, t.Date).Label()]
 		ids = append(ids, "cashew:"+t.ID)
 		names = append(names, t.Name)
 		catOf = append(catOf, t.Category)

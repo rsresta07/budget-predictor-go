@@ -1,4 +1,5 @@
-// Package bs implements the Bikram Sambat (Nepali) calendar for budget months.
+// Package bs implements the months a budget runs by: those of the Bikram Sambat (Nepali) calendar, or
+// English ones. Which of the two is a choice per budget, so a Month carries its calendar.
 //
 // A Nepali month has 29–32 days and does not line up with English months,
 // so budget periods are derived from this table instead of a fixed English
@@ -16,6 +17,39 @@ import (
 var Names = [12]string{
 	"Baisakh", "Jestha", "Ashadh", "Shrawan", "Bhadra", "Ashwin",
 	"Kartik", "Mangsir", "Poush", "Magh", "Falgun", "Chaitra",
+}
+
+// EnglishNames lists English months in calendar order.
+var EnglishNames = [12]string{
+	"January", "February", "March", "April", "May", "June",
+	"July", "August", "September", "October", "November", "December",
+}
+
+// Calendar is what a budget's months follow. The zero value is Nepali.
+type Calendar uint8
+
+const (
+	Nepali Calendar = iota
+	English
+)
+
+// String is the name used in the database, the API and backups.
+func (c Calendar) String() string {
+	if c == English {
+		return "english"
+	}
+	return "nepali"
+}
+
+// ParseCalendar reads what String wrote. Empty means Nepali: older clients and files do not say.
+func ParseCalendar(s string) (Calendar, bool) {
+	switch s {
+	case "", "nepali":
+		return Nepali, true
+	case "english":
+		return English, true
+	}
+	return Nepali, false
 }
 
 const (
@@ -41,10 +75,11 @@ var monthLengths = map[int][12]int{
 	2089: {30, 32, 31, 32, 31, 30, 30, 30, 29, 30, 30, 30},
 }
 
-// Month identifies one Nepali month. Index is 0-based (0 = Baisakh).
+// Month identifies one month. Index is 0-based (0 = Baisakh or January).
 type Month struct {
 	Year  int
 	Index int
+	Cal   Calendar
 }
 
 func lengths(year int) [12]int {
@@ -92,6 +127,10 @@ func (m Month) Normalize() Month {
 // Range returns the first and last day (inclusive, UTC midnight) of the month.
 func (m Month) Range() (time.Time, time.Time) {
 	m = m.Normalize()
+	if m.Cal == English {
+		first := time.Date(m.Year, time.Month(m.Index+1), 1, 0, 0, 0, 0, time.UTC)
+		return first, first.AddDate(0, 1, -1)
+	}
 	start := yearStart(m.Year)
 	l := lengths(m.Year)
 	for i := 0; i < m.Index; i++ {
@@ -102,33 +141,47 @@ func (m Month) Range() (time.Time, time.Time) {
 
 // Days returns the number of days in the month.
 func (m Month) Days() int {
-	m = m.Normalize()
-	return lengths(m.Year)[m.Index]
+	first, last := m.Range()
+	return int(last.Sub(first).Hours()/24) + 1
 }
 
 // Name returns the month name, e.g. "Mangsir".
-func (m Month) Name() string { return Names[m.Normalize().Index] }
+func (m Month) Name() string {
+	if m.Cal == English {
+		return EnglishNames[m.Normalize().Index]
+	}
+	return Names[m.Normalize().Index]
+}
 
 // Label returns the canonical unique label, e.g. "Mangsir 2083".
 func (m Month) Label() string {
 	m = m.Normalize()
-	return Names[m.Index] + " " + strconv.Itoa(m.Year)
+	return m.Name() + " " + strconv.Itoa(m.Year)
 }
 
 // Next returns the following month.
-func (m Month) Next() Month { return Month{m.Year, m.Index + 1}.Normalize() }
+func (m Month) Next() Month { return m.Add(1) }
 
 // Prev returns the preceding month.
-func (m Month) Prev() Month { return Month{m.Year, m.Index - 1}.Normalize() }
+func (m Month) Prev() Month { return m.Add(-1) }
 
-// Before reports whether m is earlier than o.
+// Add returns the month n months later, or earlier when n is below 0.
+func (m Month) Add(n int) Month { return Month{m.Year, m.Index + n, m.Cal}.Normalize() }
+
+// Since is how many months m comes after o, in the same calendar.
+func (m Month) Since(o Month) int { return (m.Year-o.Year)*12 + m.Index - o.Index }
+
+// Before reports whether m is earlier than o, in the same calendar.
 func (m Month) Before(o Month) bool {
 	m, o = m.Normalize(), o.Normalize()
 	return m.Year < o.Year || (m.Year == o.Year && m.Index < o.Index)
 }
 
-// Containing finds the Nepali month containing the date (time-of-day is ignored).
-func Containing(t time.Time) Month {
+// Containing finds the month of a calendar containing the date (time-of-day is ignored).
+func Containing(cal Calendar, t time.Time) Month {
+	if cal == English {
+		return Month{t.Year(), int(t.Month()) - 1, English}
+	}
 	d := time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, time.UTC)
 	year := firstYear
 	// Walk forward or backward to the right year; years are ~365 days so this is a few steps.
@@ -154,7 +207,7 @@ func Containing(t time.Time) Month {
 		start = next
 		idx++
 	}
-	return Month{year, idx}
+	return Month{year, idx, Nepali}
 }
 
 var aliases = map[string]int{
@@ -172,7 +225,7 @@ var aliases = map[string]int{
 	"chaitra": 11, "chait": 11, "chaitra.": 11,
 }
 
-// Parse extracts a month from free-form text such as "Asaar 2083" or "Poush".
+// Parse extracts a Nepali month from free-form text such as "Asaar 2083" or "Poush".
 // Year is 0 when absent. ok is false when no month name is recognised.
 func Parse(name string) (index int, year int, ok bool) {
 	index = -1
@@ -188,9 +241,11 @@ func Parse(name string) (index int, year int, ok bool) {
 	return index, year, index >= 0
 }
 
-// IsEnglish reports whether label names an English month as the phone app writes it, e.g. "December 2026".
-// Such months are not supported here yet: docs/adr/0002-nepali-or-english-months.md.
-func IsEnglish(label string) bool {
-	_, err := time.Parse("January 2006", strings.Join(strings.Fields(label), " "))
-	return err == nil
+// ParseEnglish reads the label of an English month, e.g. "December 2026".
+func ParseEnglish(label string) (Month, bool) {
+	t, err := time.Parse("January 2006", strings.Join(strings.Fields(label), " "))
+	if err != nil {
+		return Month{}, false
+	}
+	return Containing(English, t), true
 }

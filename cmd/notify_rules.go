@@ -45,23 +45,26 @@ func findBills(ctx context.Context, now time.Time) ([]notify.Candidate, error) {
 		return nil, nil
 	}
 	var rows []struct {
-		UserID string `db:"user_id"`
+		UserID   string `db:"user_id"`
+		Calendar string `db:"calendar"`
 		RecurringItem
 	}
-	if err := db.DB.SelectContext(ctx, &rows, `SELECT user_id, `+recurringColumns+` FROM recurring_items WHERE kind = 'expense'`); err != nil {
+	if err := db.DB.SelectContext(ctx, &rows, `SELECT r.*, u.budget_calendar AS calendar FROM users u JOIN
+		(SELECT user_id, `+recurringColumns+` FROM recurring_items WHERE kind = 'expense') r ON r.user_id = u.id`); err != nil {
 		return nil, err
 	}
 	var out []notify.Candidate
 	for _, r := range rows {
-		if c, ok := billReminder(r.UserID, r.RecurringItem, now); ok {
+		cal, _ := bs.ParseCalendar(r.Calendar)
+		if c, ok := billReminder(r.UserID, r.RecurringItem, cal, now); ok {
 			out = append(out, c)
 		}
 	}
 	return out, nil
 }
 
-func billReminder(userID string, it RecurringItem, now time.Time) (notify.Candidate, bool) {
-	next := it.nextDue(now)
+func billReminder(userID string, it RecurringItem, cal bs.Calendar, now time.Time) (notify.Candidate, bool) {
+	next := it.nextDue(cal, now)
 	due, err := time.Parse(dateLayout, next)
 	if err != nil {
 		return notify.Candidate{}, false
@@ -99,18 +102,19 @@ type monthFacts struct {
 	WantsPct  float64   `db:"goal_fun_pct"`
 	NeedsUsed float64   `db:"needs"`
 	WantsUsed float64   `db:"wants"`
+	Calendar  string    `db:"calendar"`
 }
 
 // currentMonths lists the running month of everyone who has spending in it.
 func currentMonths(ctx context.Context, now time.Time) ([]monthFacts, error) {
 	var out []monthFacts
 	err := db.DB.SelectContext(ctx, &out, `
-		SELECT m.id, m.user_id, m.name, m.end_date, m.budget, m.goal_fundamentals_pct, m.goal_fun_pct,
+		SELECT m.id, m.user_id, u.budget_calendar AS calendar, m.name, m.end_date, m.budget, m.goal_fundamentals_pct, m.goal_fun_pct,
 		       COALESCE(SUM(e.amount) FILTER (WHERE e.bucket = 'Fundamentals'), 0) AS needs,
 		       COALESCE(SUM(e.amount) FILTER (WHERE e.bucket = 'Fun Bucket'), 0) AS wants
-		FROM budget_months m JOIN month_expenses e ON e.month_id = m.id
+		FROM budget_months m JOIN month_expenses e ON e.month_id = m.id JOIN users u ON u.id = m.user_id
 		WHERE $1::date BETWEEN m.start_date AND m.end_date
-		GROUP BY m.id`, now.Format(dateLayout))
+		GROUP BY m.id, u.id`, now.Format(dateLayout))
 	return out, err
 }
 
@@ -124,11 +128,12 @@ func findBudgetAlerts(ctx context.Context, now time.Time) ([]notify.Candidate, e
 	}
 	var out []notify.Candidate
 	for _, m := range months {
-		limits, err := loadAllowances(m.UserID, now)
+		cal, _ := bs.ParseCalendar(m.Calendar)
+		limits, err := loadAllowances(m.UserID, cal, now)
 		if err != nil {
 			return nil, err
 		}
-		insights, err := loadInsights(m.UserID, now)
+		insights, err := loadInsights(m.UserID, cal, now)
 		if err != nil {
 			return nil, err
 		}
@@ -231,20 +236,23 @@ func findMonthEnd(ctx context.Context, now time.Time) ([]notify.Candidate, error
 	if now.Hour() < morningHour {
 		return nil, nil
 	}
-	left := notify.DaysBetween(now, lastDay(now)) + 1
-	if left > monthEndDays {
+	if daysLeft(bs.Nepali, now) > monthEndDays && daysLeft(bs.English, now) > monthEndDays {
 		return nil, nil
 	}
 	months, err := currentMonths(ctx, now)
 	if err != nil {
 		return nil, err
 	}
-	when := "today"
-	if left == 2 {
-		when = "tomorrow"
-	}
 	var out []notify.Candidate
 	for _, m := range months {
+		cal, _ := bs.ParseCalendar(m.Calendar)
+		left, when := daysLeft(cal, now), "today"
+		if left > monthEndDays {
+			continue
+		}
+		if left == 2 {
+			when = "tomorrow"
+		}
 		out = append(out, notify.Candidate{
 			UserID: m.UserID, Category: "summary", Key: "summary:" + m.ID,
 			Message: notify.Message{Title: fmt.Sprintf("%s ends %s", m.Name, when), Body: "See how the month went and what next month may cost.", URL: "/", Tag: "summary"},
@@ -253,7 +261,8 @@ func findMonthEnd(ctx context.Context, now time.Time) ([]notify.Candidate, error
 	return out, nil
 }
 
-func lastDay(now time.Time) time.Time {
-	_, end := bs.Containing(now).Range()
-	return end
+// daysLeft counts the days of the running month that are left, today included.
+func daysLeft(cal bs.Calendar, now time.Time) int {
+	_, end := bs.Containing(cal, now).Range()
+	return notify.DaysBetween(now, end) + 1
 }

@@ -3,6 +3,7 @@ package cmd
 import (
 	"encoding/csv"
 	"fmt"
+	"masanta-api/bs"
 	"masanta-api/db"
 	"net/http"
 	"strconv"
@@ -81,7 +82,7 @@ type exportPlanned struct {
 // backupDoc is the JSON backup format; RestoreBackupHandler reads the same shape.
 type backupDoc struct {
 	ExportedAt string `json:"exported_at"`
-	// Calendar is written by the phone app for English months, which can't be restored here yet.
+	// Calendar its months follow; left out for Nepali ones, as in older files.
 	Calendar     string                `json:"calendar,omitempty"`
 	Months       []exportMonth         `json:"months"`
 	Transactions []TransactionResponse `json:"transactions"`
@@ -181,6 +182,14 @@ func collectBackup(userID string) (backupDoc, error) {
 		return backupDoc{}, err
 	}
 
+	cal, err := budgetCalendar(db.DB, userID)
+	if err != nil {
+		return backupDoc{}, err
+	}
+	calendar := ""
+	if cal != bs.Nepali {
+		calendar = cal.String()
+	}
 	places := []exportPlace{}
 	if err := db.DB.Select(&places, `SELECT goal, account, amount FROM goal_places WHERE user_id = $1 ORDER BY goal, account`, userID); err != nil {
 		return backupDoc{}, err
@@ -216,6 +225,7 @@ func collectBackup(userID string) (backupDoc, error) {
 
 	return backupDoc{
 		ExportedAt: time.Now().UTC().Format(time.RFC3339),
+		Calendar:   calendar,
 		Months:     months, Transactions: entries, Loans: loans, Categories: looks, Savings: savings,
 		Recurring: recurring, Allowances: allowances, Tags: tags, Debts: debts, Planned: planned, AccountPrefs: prefs, GoalPlaces: places,
 	}, nil

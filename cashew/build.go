@@ -24,9 +24,9 @@ type Account struct {
 	Currency string
 }
 
-// Month is one Nepali month rebuilt from the individual transactions, in NPR.
+// Month is one month rebuilt from the individual transactions, in NPR.
 type Month struct {
-	BS       bs.Month
+	Month    bs.Month
 	Start    float64 // money free at the start, see Build
 	Incomes  []Row
 	Expenses []Row // by category; the caller decides which bucket each belongs to
@@ -71,6 +71,7 @@ type Recurring struct {
 }
 
 type Result struct {
+	Calendar     bs.Calendar
 	Months       []Month // oldest first, no gaps
 	Transactions []Transaction
 	Looks        []Look
@@ -216,16 +217,16 @@ func (d *Data) currencyOf(walletID string) string {
 // savingsWallets finds accounts used only to put money aside, such as a recurring deposit: nothing was
 // ever bought from them, money went in at least twice and more often than out, and at most a tenth of
 // it was income (interest). Money tied to a goal says nothing about the account, so it is not looked at.
-func (d *Data) savingsWallets(now time.Time, savings map[string]*Goal) map[string]bool {
+func (d *Data) savingsWallets(cal bs.Calendar, now time.Time, savings map[string]*Goal) map[string]bool {
 	type use struct {
 		in, out       int
 		total, earned float64
 		spent         bool
 	}
 	uses := map[string]*use{}
-	current := bs.Containing(now)
+	current := bs.Containing(cal, now)
 	for _, t := range d.txns {
-		if !t.Paid || t.Date.IsZero() || savings[t.Goal] != nil || current.Before(bs.Containing(t.Date)) {
+		if !t.Paid || t.Date.IsZero() || savings[t.Goal] != nil || current.Before(bs.Containing(cal, t.Date)) {
 			continue
 		}
 		u := uses[t.Wallet]
@@ -256,7 +257,7 @@ func (d *Data) savingsWallets(now time.Time, savings map[string]*Goal) map[strin
 	return out
 }
 
-// Build turns the transaction list into Nepali months.
+// Build turns the transaction list into months of a calendar.
 //
 //   - Spending and income are ordinary paid transactions. Transfers and balance corrections are neither.
 //   - Money lent or borrowed is not spending: an open loan is its own line, a settled one cancels out and
@@ -270,8 +271,8 @@ func (d *Data) savingsWallets(now time.Time, savings map[string]*Goal) map[strin
 //     really there; Cashew's balance corrections end up in the start instead of in income.
 //
 // Everything in Cashew ends up in Transactions; what changes no total is only Listed.
-func (d *Data) Build(now time.Time) Result {
-	var res Result
+func (d *Data) Build(cal bs.Calendar, now time.Time) Result {
+	res := Result{Calendar: cal}
 	rules, ruleName := d.rules(now)
 	res.Recurring = rules
 
@@ -289,7 +290,7 @@ func (d *Data) Build(now time.Time) Result {
 		goalOrder = append(goalOrder, g.ID)
 	}
 
-	saving := d.savingsWallets(now, savings)
+	saving := d.savingsWallets(cal, now, savings)
 	for _, w := range d.wallets {
 		if name := clean(w.Name); name != "" && saving[w.ID] {
 			res.SavingsAccounts = append(res.SavingsAccounts, name)
@@ -305,7 +306,7 @@ func (d *Data) Build(now time.Time) Result {
 	byMonth := map[bs.Month]*acc{}
 	noRate := map[string]bool{}
 	looked := map[string]bool{}
-	current := bs.Containing(now)
+	current := bs.Containing(cal, now)
 
 	look := func(l Look) {
 		if !looked[l.Name] {
@@ -388,7 +389,7 @@ func (d *Data) Build(now time.Time) Result {
 			}
 			continue
 		}
-		m := bs.Containing(t.Date)
+		m := bs.Containing(cal, t.Date)
 		if current.Before(m) {
 			res.Unpaid++
 			continue
@@ -478,8 +479,8 @@ func (d *Data) Build(now time.Time) Result {
 
 	balance := map[string]float64{}
 	goalBalance := map[string]map[string]float64{}
-	for m := bs.Containing(res.First); !bs.Containing(res.Last).Before(m); m = m.Next() {
-		out := Month{BS: m}
+	for m := bs.Containing(cal, res.First); !bs.Containing(cal, res.Last).Before(m); m = m.Next() {
+		out := Month{Month: m}
 		var in, spent, saved float64
 		if a := byMonth[m]; a != nil {
 			for w, v := range a.wallet {

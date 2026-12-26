@@ -1,13 +1,13 @@
 # ADR-0002: Nepali or English months
 
-**Status:** Accepted. Step 1 is built, the rest is not
+**Status:** Accepted and built. Not deployed yet
 **Date:** 2026-12-26
 **Decider:** the owner
 **Applies to:** the API and the website. The phone app has its own version
 
 ## Context
 
-The phone app can run a budget by Nepali or by English months. The website and this API only know Nepali ones. The owner wants the same choice here.
+The phone app can run a budget by Nepali or by English months. The website and this API only knew Nepali ones. The owner wanted the same choice here.
 
 What the design has to respect:
 
@@ -87,9 +87,10 @@ A request that began before a change could add "Poush 2083" after it. The change
 
 1. [x] Refuse a restore with English months, stop renaming them, and test both
    - [ ] Deploy it alone
-2. [ ] Add the column, the calendar in `bs.Month`, and pass it everywhere. Compare Nepali forecasts before and after: they must be identical
-3. [ ] Add the conversion, the locks, `PUT /budget/calendar` and the shared test budgets
-4. [ ] Follow `calendar` in backups, the Cashew import and notifications
-5. [ ] Website: the choice in Settings, date picker, bills, plans, year page and texts
-6. [ ] Say in B-6 that both calendars work, and change M-15 and M-47 in the phone app. Remove its warning about the website
-7. [ ] Update `docs/` in all three projects
+2. [x] Add the column, the calendar in `bs.Month`, and pass it everywhere. Compare Nepali forecasts before and after: they must be identical
+3. [x] Add the conversion, the locks, `PUT /budget/calendar` and the shared test budgets
+4. [x] Follow `calendar` in backups, the Cashew import and notifications
+5. [x] Website: the choice in Settings, date picker, bills, plans, year page and texts
+6. [x] Say in B-6 that both calendars work, and change M-15 and M-47 in the phone app. Remove its warning about the website
+7. [x] Update `docs/` in all three projects
+8. [ ] Deploy the API first, then the website: the new website asks for `PUT /budget/calendar`

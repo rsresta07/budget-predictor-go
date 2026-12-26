@@ -37,7 +37,7 @@ type BudgetMonthDTO struct {
 	Incomes             []IncomeItem           `json:"incomes"`
 	Expenses            []xlsx.CategoryExpense `json:"expenses"`
 	Accounts            []xlsx.AccountBalance  `json:"accounts"`
-	Days                int                    `json:"days"`            // length of this Nepali month (29-32)
+	Days                int                    `json:"days"`            // length of this month
 	DaysLeft            int                    `json:"days_left"`       // days remaining incl. today; 0 once the month is over
 	IsCurrent           bool                   `json:"is_current"`      // today falls inside this month
 	ClosingBalance      float64                `json:"closing_balance"` // starting balance + income - expenses - lent
@@ -49,13 +49,14 @@ type BudgetMonthDTO struct {
 	Lent float64 `json:"lent" db:"lent"`
 }
 
-// CreateMonthRequest adds a specific Nepali month. Both fields are optional:
+// CreateMonthRequest adds a specific month. Both fields are optional:
 // with neither, the month after the latest existing one is created.
 type CreateMonthRequest struct {
 	BSYear          int      `json:"bs_year"`
-	BSMonth         int      `json:"bs_month"` // 1 = Baisakh ... 12 = Chaitra
+	BSMonth         int      `json:"bs_month"` // 1 = Baisakh or January
 	StartingBalance *float64 `json:"starting_balance"`
 	Budget          *float64 `json:"budget"`
+	Calendar        string   `json:"calendar"` // the one BSYear and BSMonth are in; empty is Nepali
 }
 
 type UpdateMonthRequest struct {
@@ -70,7 +71,7 @@ type UpdateMonthRequest struct {
 	Accounts            []xlsx.AccountBalance  `json:"accounts"`
 }
 
-// GetBudgetWorkspaceHandler returns all Nepali budget months, expenses, accounts, savings plans, and next-month prediction.
+// GetBudgetWorkspaceHandler returns all budget months, expenses, accounts, savings plans, and next-month prediction.
 func GetBudgetWorkspaceHandler(c echo.Context) error {
 	userID, _ := c.Get("user_id").(string)
 	if userID == "" {
@@ -78,12 +79,13 @@ func GetBudgetWorkspaceHandler(c echo.Context) error {
 	}
 
 	now := time.Now()
-	if err := EnsureCurrentMonths(userID, now); err != nil {
+	cal, err := EnsureCurrentMonths(userID, now)
+	if err != nil {
 		return c.JSON(http.StatusInternalServerError, map[string]string{"error": "could not prepare current month: " + err.Error()})
 	}
 
 	var months []BudgetMonthDTO
-	err := db.DB.Select(&months, `
+	err = db.DB.Select(&months, `
 		SELECT id, name, to_char(start_date, 'YYYY-MM-DD') as start_date, to_char(end_date, 'YYYY-MM-DD') as end_date,
 		       starting_balance, total_net_income, budget, goal_fundamentals_pct, goal_fun_pct, goal_future_pct, lent
 		FROM budget_months
@@ -93,7 +95,7 @@ func GetBudgetWorkspaceHandler(c echo.Context) error {
 		return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
 	}
 
-	planned, err := loadPlanned(userID, now)
+	planned, err := loadPlanned(userID, cal, now)
 	if err != nil {
 		return fail(c, err)
 	}
@@ -126,7 +128,7 @@ func GetBudgetWorkspaceHandler(c echo.Context) error {
 		}
 		var festive float64
 		if start, err := time.Parse(dateLayout, months[i].StartDate); err == nil {
-			festive, _ = bs.Containing(start).Festival()
+			festive, _ = bs.Containing(cal, start).Festival()
 		}
 		wbMonths = append(wbMonths, xlsx.MonthlySheet{
 			Festive:         festive,
@@ -179,7 +181,7 @@ func GetBudgetWorkspaceHandler(c echo.Context) error {
 	if err := db.DB.Select(&rules, `SELECT `+recurringColumns+` FROM recurring_items WHERE user_id = $1`, userID); err != nil {
 		return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
 	}
-	current := bs.Containing(now)
+	current := bs.Containing(cal, now)
 	var running *xlsx.MonthlySheet
 	for i := range months {
 		if months[i].IsCurrent {
@@ -223,6 +225,7 @@ func GetBudgetWorkspaceHandler(c echo.Context) error {
 	}
 
 	return c.JSON(http.StatusOK, map[string]interface{}{
+		"calendar":   cal.String(),
 		"months":     months,
 		"plan":       plans,
 		"prediction": prediction,
@@ -494,10 +497,10 @@ func GetMonthExpensesHandler(c echo.Context) error {
 	})
 }
 
-// CalendarMonth is one selectable Nepali month in the calendar listing.
+// CalendarMonth is one selectable month in the calendar listing.
 type CalendarMonth struct {
 	BSYear    int    `json:"bs_year"`
-	BSMonth   int    `json:"bs_month"` // 1 = Baisakh ... 12 = Chaitra
+	BSMonth   int    `json:"bs_month"` // 1 = Baisakh or January
 	Name      string `json:"name"`
 	StartDate string `json:"start_date"`
 	EndDate   string `json:"end_date"`
@@ -506,7 +509,7 @@ type CalendarMonth struct {
 	IsCurrent bool   `json:"is_current"`
 }
 
-// GetBudgetCalendarHandler lists Nepali months from 18 months back through next month,
+// GetBudgetCalendarHandler lists months from 18 months back through next month,
 // flagging which ones the user already has, so the UI can offer a pick-list instead of free text.
 func GetBudgetCalendarHandler(c echo.Context) error {
 	userID, _ := c.Get("user_id").(string)
@@ -522,11 +525,12 @@ func GetBudgetCalendarHandler(c echo.Context) error {
 		have[n] = true
 	}
 
-	current := bs.Containing(time.Now())
-	first := current
-	for i := 0; i < 18; i++ {
-		first = first.Prev()
+	cal, err := budgetCalendar(db.DB, userID)
+	if err != nil {
+		return fail(c, err)
 	}
+	current := bs.Containing(cal, time.Now())
+	first := current.Add(-18)
 	out := []CalendarMonth{}
 	for m := current.Next(); !m.Before(first); m = m.Prev() {
 		s, e := m.Range()
@@ -539,8 +543,8 @@ func GetBudgetCalendarHandler(c echo.Context) error {
 	return c.JSON(http.StatusOK, map[string]interface{}{"months": out})
 }
 
-// CreateBudgetMonthHandler adds a Nepali month. The name and dates come from the
-// Nepali calendar; balances carry over from the closest earlier month.
+// CreateBudgetMonthHandler adds a month. The name and dates come from the
+// budget's calendar; balances carry over from the closest earlier month.
 func CreateBudgetMonthHandler(c echo.Context) error {
 	userID, _ := c.Get("user_id").(string)
 	if userID == "" {
@@ -552,25 +556,30 @@ func CreateBudgetMonthHandler(c echo.Context) error {
 		return c.JSON(http.StatusBadRequest, map[string]string{"error": "invalid request"})
 	}
 
+	cal, err := EnsureCurrentMonths(userID, time.Now())
+	if err != nil {
+		return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
+	}
+	if !sameCalendar(req.Calendar, cal) {
+		return otherCalendar(c, cal)
+	}
+
 	var target bs.Month
 	switch {
 	case req.BSYear != 0 || req.BSMonth != 0:
 		if req.BSYear < 2000 || req.BSYear > 2200 || req.BSMonth < 1 || req.BSMonth > 12 {
-			return c.JSON(http.StatusBadRequest, map[string]string{"error": "bs_year (e.g. 2083) and bs_month (1-12) are required together"})
+			return c.JSON(http.StatusBadRequest, map[string]string{"error": "bs_year and bs_month (1-12) are required together"})
 		}
-		target = bs.Month{Year: req.BSYear, Index: req.BSMonth - 1}
+		target = bs.Month{Year: req.BSYear, Index: req.BSMonth - 1, Cal: cal}
 	default:
-		if err := EnsureCurrentMonths(userID, time.Now()); err != nil {
-			return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
-		}
 		var latest monthRow
 		if err := db.DB.Get(&latest, `SELECT id, name, start_date, end_date FROM budget_months WHERE user_id = $1 ORDER BY start_date DESC LIMIT 1`, userID); err != nil {
 			return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		}
-		target = monthForRow(latest).Next()
+		target = monthForRow(cal, latest).Next()
 	}
 
-	if bs.Containing(time.Now()).Next().Before(target) {
+	if bs.Containing(cal, time.Now()).Next().Before(target) {
 		return c.JSON(http.StatusBadRequest, map[string]string{"error": "months more than one month ahead cannot be created yet"})
 	}
 
@@ -589,6 +598,9 @@ func CreateBudgetMonthHandler(c echo.Context) error {
 	}
 
 	id, err := insertMonth(userID, seed)
+	if errors.Is(err, errOtherCalendar) {
+		return c.JSON(http.StatusConflict, map[string]string{"error": err.Error()})
+	}
 	if err != nil {
 		return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
 	}
@@ -611,24 +623,32 @@ func SyncCarryOverHandler(c echo.Context) error {
 		return c.JSON(http.StatusBadRequest, map[string]string{"error": "invalid request"})
 	}
 
+	tx, _, err := beginBudget(userID)
+	if err != nil {
+		return fail(c, err)
+	}
+	defer func() { _ = tx.Rollback() }()
 	var cur struct {
 		StartDate time.Time `db:"start_date"`
 	}
-	if err := db.DB.Get(&cur, `SELECT start_date FROM budget_months WHERE id = $1 AND user_id = $2`, monthID, userID); err != nil {
+	if err := tx.Get(&cur, `SELECT start_date FROM budget_months WHERE id = $1 AND user_id = $2`, monthID, userID); err != nil {
 		return c.JSON(http.StatusNotFound, map[string]string{"error": "budget month not found"})
 	}
 	var prevID string
-	err := db.DB.Get(&prevID, `SELECT id FROM budget_months WHERE user_id = $1 AND start_date < $2 ORDER BY start_date DESC LIMIT 1`,
+	err = tx.Get(&prevID, `SELECT id FROM budget_months WHERE user_id = $1 AND start_date < $2 ORDER BY start_date DESC LIMIT 1`,
 		userID, cur.StartDate.Format(dateLayout))
 	if err != nil {
 		return c.JSON(http.StatusNotFound, map[string]string{"error": "there is no earlier month to carry over from"})
 	}
-	closing, err := closingBalance(db.DB, prevID)
+	closing, err := closingBalance(tx, prevID)
 	if err != nil {
 		return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
 	}
-	if _, err := db.DB.Exec(`UPDATE budget_months SET starting_balance = $1 WHERE id = $2 AND user_id = $3`, closing, monthID, userID); err != nil {
+	if _, err := tx.Exec(`UPDATE budget_months SET starting_balance = $1 WHERE id = $2 AND user_id = $3`, closing, monthID, userID); err != nil {
 		return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
+	}
+	if err := tx.Commit(); err != nil {
+		return fail(c, err)
 	}
 	return c.JSON(http.StatusOK, map[string]interface{}{"starting_balance": closing})
 }
@@ -741,7 +761,7 @@ func UpdateBudgetMonthHandler(c echo.Context) error {
 		return c.JSON(http.StatusBadRequest, map[string]string{"error": "income must be non-negative"})
 	}
 
-	tx, err := db.DB.Beginx()
+	tx, _, err := beginBudget(userID)
 	if err != nil {
 		return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
 	}
@@ -890,7 +910,7 @@ func nepaliMonthToDates(name string, now time.Time, fallback bs.Month) (label st
 	idx, year, ok := bs.Parse(name)
 	m := fallback
 	if ok {
-		current := bs.Containing(now)
+		current := bs.Containing(bs.Nepali, now)
 		if year == 0 {
 			year = current.Year
 			if current.Before(bs.Month{Year: year, Index: idx}) {
@@ -926,11 +946,15 @@ func ImportWorkbookToDBHandler(c echo.Context) error {
 	}
 
 	// Bring any legacy-named months onto the Nepali calendar first so the import updates them in place.
-	if err := normalizeLegacyMonths(userID); err != nil {
-		return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
+	if cal, err := budgetCalendar(db.DB, userID); err != nil {
+		return fail(c, err)
+	} else if cal == bs.Nepali {
+		if err := normalizeLegacyMonths(userID); err != nil {
+			return fail(c, err)
+		}
 	}
 
-	tx, err := db.DB.Beginx()
+	tx, cal, err := beginBudget(userID)
 	if err != nil {
 		return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
 	}
@@ -938,9 +962,12 @@ func ImportWorkbookToDBHandler(c echo.Context) error {
 	fail := func(err error) error {
 		return c.JSON(http.StatusInternalServerError, map[string]string{"error": "import failed: " + err.Error()})
 	}
+	if cal != bs.Nepali {
+		return bad(c, "The workbook has Nepali months and your budget runs by English ones. Change Settings, Months to Nepali, import it, and change back.")
+	}
 
 	now := time.Now().UTC()
-	current := bs.Containing(now)
+	current := bs.Containing(bs.Nepali, now)
 	for idx, m := range wb.Months {
 		// A sheet whose name is not a Nepali month is placed relative to today (newest first).
 		fallback := current
@@ -1100,7 +1127,7 @@ func UpsertSavingsPlanHandler(c echo.Context) error {
 		targetDate = td
 	}
 
-	tx, err := db.DB.Beginx()
+	tx, cal, err := beginBudget(userID)
 	if err != nil {
 		return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
 	}
@@ -1125,7 +1152,7 @@ func UpsertSavingsPlanHandler(c echo.Context) error {
 	// A hand edit of the collected amount is a movement in the current month.
 	if d := req.CollectedTotal - before; math.Abs(d) >= 0.005 {
 		if _, err := tx.Exec(`INSERT INTO savings_ledger (user_id, name, month_start, delta, kind) VALUES ($1, $2, $3, $4, 'manual')`,
-			userID, name, monthStartFor(time.Now()).Format(dateLayout), d); err != nil {
+			userID, name, monthStartFor(cal, time.Now()).Format(dateLayout), d); err != nil {
 			return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		}
 		if d < 0 {
@@ -1153,15 +1180,23 @@ func DeleteSavingsPlanHandler(c echo.Context) error {
 		return c.JSON(http.StatusBadRequest, map[string]string{"error": "name is required"})
 	}
 
-	if _, err := db.DB.Exec(`DELETE FROM goal_places WHERE user_id = $1 AND LOWER(goal) = LOWER($2)`, userID, name); err != nil {
+	tx, _, err := beginBudget(userID)
+	if err != nil {
 		return fail(c, err)
 	}
-	if _, err := db.DB.Exec(`DELETE FROM savings_ledger WHERE user_id = $1 AND LOWER(name) = LOWER($2)`, userID, name); err != nil {
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.Exec(`DELETE FROM goal_places WHERE user_id = $1 AND LOWER(goal) = LOWER($2)`, userID, name); err != nil {
+		return fail(c, err)
+	}
+	if _, err := tx.Exec(`DELETE FROM savings_ledger WHERE user_id = $1 AND LOWER(name) = LOWER($2)`, userID, name); err != nil {
 		return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
 	}
-	if _, err := db.DB.Exec(`DELETE FROM savings_plans WHERE user_id = $1 AND name = $2`, userID, name); err != nil {
+	if _, err := tx.Exec(`DELETE FROM savings_plans WHERE user_id = $1 AND name = $2`, userID, name); err != nil {
 		return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
 	}
 
+	if err := tx.Commit(); err != nil {
+		return fail(c, err)
+	}
 	return c.JSON(http.StatusOK, map[string]string{"status": "deleted"})
 }

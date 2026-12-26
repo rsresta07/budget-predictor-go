@@ -11,7 +11,7 @@ import (
 	"github.com/labstack/echo/v4"
 )
 
-// RecurringItem is a rent/salary/subscription that is added to every new Nepali month.
+// RecurringItem is a rent/salary/subscription that is added to every new month.
 type RecurringItem struct {
 	ID     string  `json:"id" db:"id"`
 	Kind   string  `json:"kind" db:"kind"` // "expense" | "income"
@@ -20,9 +20,9 @@ type RecurringItem struct {
 	Amount float64 `json:"amount" db:"amount"`
 	// Frequency is weekly, monthly, quarterly or yearly (default monthly).
 	Frequency string `json:"frequency" db:"frequency"`
-	// DueDay is the weekday (0 = Sunday) for weekly items, otherwise the BS day of month (1-32).
+	// DueDay is the weekday (0 = Sunday) for weekly items, otherwise the day of the month (1-32).
 	DueDay int `json:"due_day" db:"due_day"`
-	// DueMonth is the BS month (1 = Baisakh) a quarterly/yearly item first falls due.
+	// DueMonth is the month of the budget's calendar (1 = Baisakh or January) a quarterly/yearly item first falls due.
 	DueMonth int `json:"due_month" db:"due_month"`
 	// Derived, not stored.
 	MonthlyCost float64 `json:"monthly_cost" db:"-"`
@@ -31,7 +31,7 @@ type RecurringItem struct {
 
 const recurringColumns = `id, kind, name, bucket, amount, frequency, due_day, due_month`
 
-// occursIn reports whether the item falls due at least once in the BS month.
+// occursIn reports whether the item falls due at least once in the month.
 func (it RecurringItem) occursIn(m bs.Month) bool {
 	m = m.Normalize()
 	switch it.Frequency {
@@ -80,7 +80,7 @@ func (it RecurringItem) monthlyCost() float64 {
 }
 
 // nextDue is the first due date on or after today (empty if none within two years).
-func (it RecurringItem) nextDue(today time.Time) string {
+func (it RecurringItem) nextDue(cal bs.Calendar, today time.Time) string {
 	today = dateOnly(today)
 	if it.Frequency == "weekly" {
 		for i := 0; i < 7; i++ {
@@ -91,7 +91,7 @@ func (it RecurringItem) nextDue(today time.Time) string {
 		}
 		return ""
 	}
-	m := bs.Containing(today)
+	m := bs.Containing(cal, today)
 	for i := 0; i < 26; i++ {
 		if it.occursIn(m) {
 			start, _ := m.Range()
@@ -111,9 +111,9 @@ func (it RecurringItem) nextDue(today time.Time) string {
 	return ""
 }
 
-func (it *RecurringItem) fillDerived(now time.Time) {
+func (it *RecurringItem) fillDerived(cal bs.Calendar, now time.Time) {
 	it.MonthlyCost = it.monthlyCost()
-	it.NextDue = it.nextDue(now)
+	it.NextDue = it.nextDue(cal, now)
 }
 
 // normalise validates frequency/due fields and fills defaults.
@@ -137,7 +137,7 @@ func (it *RecurringItem) normalise() string {
 			it.DueDay = 1
 		}
 		if it.DueMonth < 1 || it.DueMonth > 12 {
-			return "due_month must be 1 (Baisakh) to 12 (Chaitra)"
+			return "due_month must be 1 to 12"
 		}
 	default:
 		return "frequency must be weekly, monthly, quarterly or yearly"
@@ -230,10 +230,14 @@ func GetRecurringHandler(c echo.Context) error {
 	if err := db.DB.Select(&all, `SELECT `+recurringColumns+` FROM recurring_items WHERE user_id = $1 AND ($2 = '' OR name ILIKE $3) ORDER BY kind, name`, userID, term, likePattern(term)); err != nil {
 		return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
 	}
+	cal, err := budgetCalendar(db.DB, userID)
+	if err != nil {
+		return fail(c, err)
+	}
 	now := time.Now()
 	var summary RecurringSummary
 	for i := range all {
-		all[i].fillDerived(now)
+		all[i].fillDerived(cal, now)
 		if all[i].Kind == "income" {
 			summary.MonthlyIncome += all[i].MonthlyCost
 		} else {
@@ -257,7 +261,10 @@ func CreateRecurringHandler(c echo.Context) error {
 	if userID == "" {
 		return c.JSON(http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
 	}
-	var req RecurringItem
+	var req struct {
+		RecurringItem
+		Calendar string `json:"calendar"` // the one DueDay and DueMonth are in
+	}
 	if err := c.Bind(&req); err != nil {
 		return c.JSON(http.StatusBadRequest, map[string]string{"error": "invalid request"})
 	}
@@ -282,14 +289,17 @@ func CreateRecurringHandler(c echo.Context) error {
 		return c.JSON(http.StatusBadRequest, map[string]string{"error": "kind must be expense or income"})
 	}
 
-	if err := EnsureCurrentMonths(userID, time.Now()); err != nil {
+	if _, err := EnsureCurrentMonths(userID, time.Now()); err != nil {
 		return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
 	}
-	tx, err := db.DB.Beginx()
+	tx, cal, err := beginBudget(userID)
 	if err != nil {
 		return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
 	}
 	defer func() { _ = tx.Rollback() }()
+	if !sameCalendar(req.Calendar, cal) {
+		return otherCalendar(c, cal)
+	}
 
 	err = tx.Get(&req.ID, `
 		INSERT INTO recurring_items (user_id, kind, name, bucket, amount, frequency, due_day, due_month) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
@@ -303,17 +313,17 @@ func CreateRecurringHandler(c echo.Context) error {
 	}
 
 	var monthID string
-	current := bs.Containing(time.Now())
+	current := bs.Containing(cal, time.Now())
 	if err := tx.Get(&monthID, `SELECT id FROM budget_months WHERE user_id = $1 AND name = $2`, userID, current.Label()); err == nil {
-		if err := applyItems(tx, monthID, current, []RecurringItem{req}); err != nil {
+		if err := applyItems(tx, monthID, current, []RecurringItem{req.RecurringItem}); err != nil {
 			return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		}
 	}
 	if err := tx.Commit(); err != nil {
 		return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
 	}
-	req.fillDerived(time.Now())
-	return c.JSON(http.StatusCreated, req)
+	req.fillDerived(cal, time.Now())
+	return c.JSON(http.StatusCreated, req.RecurringItem)
 }
 
 func DeleteRecurringHandler(c echo.Context) error {

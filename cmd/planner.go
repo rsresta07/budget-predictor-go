@@ -72,7 +72,7 @@ func GetDebtsHandler(c echo.Context) error {
 	return c.JSON(http.StatusOK, makePage(items, sum.Total, page, limit, DebtSummary{TotalBalance: sum.Balance, TotalMinPayment: sum.Min}))
 }
 
-// SaveDebtHandler creates a debt or updates the one with the same name, and records its balance for the current Nepali month.
+// SaveDebtHandler creates a debt or updates the one with the same name, and records its balance for the current month.
 func SaveDebtHandler(c echo.Context) error {
 	userID, ok := uid(c)
 	if !ok {
@@ -92,7 +92,7 @@ func SaveDebtHandler(c echo.Context) error {
 	if req.APR > 200 {
 		return bad(c, "interest rate looks too high (annual %)")
 	}
-	tx, err := db.DB.Beginx()
+	tx, cal, err := beginBudget(userID)
 	if err != nil {
 		return fail(c, err)
 	}
@@ -103,11 +103,10 @@ func SaveDebtHandler(c echo.Context) error {
 		RETURNING id`, userID, req.Name, req.Balance, req.APR, req.MinPayment); err != nil {
 		return fail(c, err)
 	}
-	start, _ := bs.Containing(time.Now()).Range()
 	if _, err := tx.Exec(`
 		INSERT INTO debt_balances (debt_id, month_start, balance) VALUES ($1, $2, $3)
 		ON CONFLICT (debt_id, month_start) DO UPDATE SET balance = EXCLUDED.balance`,
-		req.ID, start.Format(dateLayout), req.Balance); err != nil {
+		req.ID, monthStartFor(cal, time.Now()).Format(dateLayout), req.Balance); err != nil {
 		return fail(c, err)
 	}
 	if err := tx.Commit(); err != nil {
@@ -156,7 +155,7 @@ func GetNetWorthHandler(c echo.Context) error {
 		return nil
 	}
 	now := time.Now()
-	if err := EnsureCurrentMonths(userID, now); err != nil {
+	if _, err := EnsureCurrentMonths(userID, now); err != nil {
 		return fail(c, err)
 	}
 	// Foreign balances are valued at today's rate; historical rates are not kept.
@@ -367,7 +366,7 @@ type CashFlowResponse struct {
 }
 
 // occurrences lists every due date of the item inside [from, to] (inclusive, date-only).
-func (it RecurringItem) occurrences(from, to time.Time) []time.Time {
+func (it RecurringItem) occurrences(cal bs.Calendar, from, to time.Time) []time.Time {
 	from, to = dateOnly(from), dateOnly(to)
 	var out []time.Time
 	if it.Frequency == "weekly" {
@@ -378,8 +377,8 @@ func (it RecurringItem) occurrences(from, to time.Time) []time.Time {
 		}
 		return out
 	}
-	last := bs.Containing(to)
-	for m := bs.Containing(from); !last.Before(m); m = m.Next() {
+	last := bs.Containing(cal, to)
+	for m := bs.Containing(cal, from); !last.Before(m); m = m.Next() {
 		if !it.occursIn(m) {
 			continue
 		}
@@ -399,14 +398,14 @@ func (it RecurringItem) occurrences(from, to time.Time) []time.Time {
 }
 
 // buildCashFlow lays recurring items on a timeline and tracks the running balance.
-func buildCashFlow(opening float64, items []RecurringItem, from, to time.Time) CashFlowResponse {
+func buildCashFlow(cal bs.Calendar, opening float64, items []RecurringItem, from, to time.Time) CashFlowResponse {
 	resp := CashFlowResponse{
 		From: dateOnly(from).Format(dateLayout), To: dateOnly(to).Format(dateLayout),
 		OpeningBalance: opening, Events: []CashEvent{}, LowestBalance: opening, LowestDate: dateOnly(from).Format(dateLayout),
 	}
 	var events []CashEvent
 	for _, it := range items {
-		for _, d := range it.occurrences(from, to) {
+		for _, d := range it.occurrences(cal, from, to) {
 			events = append(events, CashEvent{Date: d.Format(dateLayout), Name: it.Name, Kind: it.Kind, Amount: it.Amount})
 		}
 	}
@@ -444,7 +443,8 @@ func GetCashFlowHandler(c echo.Context) error {
 		return nil
 	}
 	now := time.Now()
-	if err := EnsureCurrentMonths(userID, now); err != nil {
+	cal, err := EnsureCurrentMonths(userID, now)
+	if err != nil {
 		return fail(c, err)
 	}
 	if _, err := ensureRates(false); err != nil {
@@ -456,24 +456,19 @@ func GetCashFlowHandler(c echo.Context) error {
 		FROM month_accounts a JOIN budget_months m ON m.id = a.month_id
 		LEFT JOIN exchange_rates r ON r.currency = a.currency
 		WHERE m.user_id = $1 AND m.name = $2
-		  AND NOT EXISTS (SELECT 1 FROM account_prefs p WHERE p.user_id = m.user_id AND p.savings AND LOWER(p.account) = LOWER(a.account))`, userID, bs.Containing(now).Label()); err != nil {
+		  AND NOT EXISTS (SELECT 1 FROM account_prefs p WHERE p.user_id = m.user_id AND p.savings AND LOWER(p.account) = LOWER(a.account))`, userID, bs.Containing(cal, now).Label()); err != nil {
 		return fail(c, err)
 	}
 	var items []RecurringItem
 	if err := db.DB.Select(&items, `SELECT `+recurringColumns+` FROM recurring_items WHERE user_id = $1`, userID); err != nil {
 		return fail(c, err)
 	}
-	_, end := bs.Containing(now).Next().Range()
+	_, end := bs.Containing(cal, now).Next().Range()
 	// Running balances depend on every earlier event, so the window is built whole and then paged.
-	resp := buildCashFlow(opening, items, now, end)
+	resp := buildCashFlow(cal, opening, items, now, end)
 	page, limit, _ := pageArgs(c, defaultPageSize)
 	resp.Total, resp.Page, resp.Limit = len(resp.Events), page, limit
 	resp.HasMore = page*limit < resp.Total
 	resp.Events = slicePage(resp.Events, page, limit)
 	return c.JSON(http.StatusOK, resp)
-}
-
-func currentMonthStart() (string, error) {
-	start, _ := bs.Containing(time.Now()).Range()
-	return start.Format(dateLayout), nil
 }

@@ -25,6 +25,7 @@ Web side: [import-and-backup.md](https://github.com/rsresta07/masanta-ui/blob/ma
 | Key | Holds |
 |---|---|
 | `exported_at` | When |
+| `calendar` | `english` when the months are English ones. Missing for Nepali |
 | `months` | Months with incomes, expenses, accounts |
 | `transactions` | Entries, except loans |
 | `loans` | Lent and borrowed, apart because older versions refuse those kinds |
@@ -46,7 +47,7 @@ The phone app adds keys of its own, such as `goal_moves` and `cashew`. The API s
 - `merge` (default) adds what is missing and never changes a month that exists.
 - `replace` clears your data first.
 - All of it or nothing. The answer counts what was added and what was `skipped`.
-- A file with English months, which the phone app can make, is refused with a `400` and nothing changes. Reasons: [ADR 2](./adr/0002-nepali-or-english-months.md).
+- After `replace`, the budget runs by the months of the file, Nepali or English. `merge` is refused with a `400` when the two differ. So is a file that mixes them. The month names count when the file does not say.
 - Files from older versions work: missing keys are treated as empty.
 
 **Automatic backups**

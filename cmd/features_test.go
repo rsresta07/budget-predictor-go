@@ -55,17 +55,17 @@ func TestRecurringMonthlyCostAndNormalise(t *testing.T) {
 func TestNextDue(t *testing.T) {
 	today := day(2026, 12, 5) // Saturday, inside Mangsir 2083
 	w := RecurringItem{Frequency: "weekly", DueDay: 1}
-	if got := w.nextDue(today); got != "2026-12-07" {
+	if got := w.nextDue(bs.Nepali, today); got != "2026-12-07" {
 		t.Fatalf("weekly next Monday = %s", got)
 	}
 	// Day 10 of Mangsir 2083 = 26 Nov (passed) so the next monthly due is day 10 of Poush 2083.
 	m := RecurringItem{Frequency: "monthly", DueDay: 10}
 	start, _ := bs.Month{Year: 2083, Index: 8}.Range()
-	if got := m.nextDue(today); got != start.AddDate(0, 0, 9).Format(dateLayout) {
+	if got := m.nextDue(bs.Nepali, today); got != start.AddDate(0, 0, 9).Format(dateLayout) {
 		t.Fatalf("monthly next = %s", got)
 	}
 	y := RecurringItem{Frequency: "yearly", DueDay: 1, DueMonth: 1}
-	if got := y.nextDue(today); got == "" || got < "2027-04-01" {
+	if got := y.nextDue(bs.Nepali, today); got == "" || got < "2027-04-01" {
 		t.Fatalf("yearly next = %q", got)
 	}
 }
@@ -163,18 +163,18 @@ func TestGuessMapping(t *testing.T) {
 func TestOccurrencesAndCashFlow(t *testing.T) {
 	from, to := day(2026, 12, 5), day(2026, 12, 31) // Mangsir 2083 ends 15 Dec; Poush starts 16 Dec
 	weekly := RecurringItem{Name: "Tea", Kind: "expense", Frequency: "weekly", DueDay: 1, Amount: 100}
-	if got := weekly.occurrences(from, to); len(got) != 4 { // Mondays: 7, 14, 21, 28 Dec
+	if got := weekly.occurrences(bs.Nepali, from, to); len(got) != 4 { // Mondays: 7, 14, 21, 28 Dec
 		t.Fatalf("weekly occurrences = %d, want 4", len(got))
 	}
 	monthly := RecurringItem{Name: "Rent", Kind: "expense", Frequency: "monthly", DueDay: 10, Amount: 9000}
 	// Day 10 of Mangsir (26 Nov) is before `from`; day 10 of Poush (25 Dec) is inside.
-	got := monthly.occurrences(from, to)
+	got := monthly.occurrences(bs.Nepali, from, to)
 	if len(got) != 1 || got[0].Format(dateLayout) != "2026-12-25" {
 		t.Fatalf("monthly occurrences = %v", got)
 	}
 
 	salary := RecurringItem{Name: "Salary", Kind: "income", Frequency: "monthly", DueDay: 10, Amount: 50000}
-	cf := buildCashFlow(1000, []RecurringItem{monthly, salary}, from, to)
+	cf := buildCashFlow(bs.Nepali, 1000, []RecurringItem{monthly, salary}, from, to)
 	if len(cf.Events) != 2 || cf.Events[0].Name != "Salary" || cf.Events[0].BalanceAfter != 51000 || cf.Events[1].BalanceAfter != 42000 {
 		t.Fatalf("events = %+v", cf.Events)
 	}
@@ -185,7 +185,7 @@ func TestOccurrencesAndCashFlow(t *testing.T) {
 	// Rent due before payday on a thin balance: shortfall at the lowest point.
 	rentFirst := RecurringItem{Name: "Rent", Kind: "expense", Frequency: "monthly", DueDay: 28, Amount: 9000} // 14 Dec
 	late := RecurringItem{Name: "Salary", Kind: "income", Frequency: "monthly", DueDay: 29, Amount: 50000}    // 15 Dec
-	cf = buildCashFlow(1000, []RecurringItem{rentFirst, late}, from, to)
+	cf = buildCashFlow(bs.Nepali, 1000, []RecurringItem{rentFirst, late}, from, to)
 	if !cf.Shortfall || cf.LowestBalance != -8000 || cf.LowestDate != "2026-12-14" {
 		t.Fatalf("shortfall = %+v", cf)
 	}

@@ -3,6 +3,7 @@ package cmd
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"masanta-api/bs"
 	"masanta-api/db"
@@ -28,18 +29,26 @@ type restoreCounts struct {
 	Skipped      int `json:"skipped"`
 }
 
-// otherCalendar reports whether a backup follows months this API does not know. The names are checked
-// too: the field gets lost when a file passes through an older version.
-func otherCalendar(doc backupDoc) bool {
-	if doc.Calendar != "" && doc.Calendar != "nepali" {
-		return true
+// fileCalendar is the calendar a backup's months follow. The names are read too: the field gets lost when a
+// file passes through an older version.
+func fileCalendar(doc backupDoc) (bs.Calendar, error) {
+	cal, ok := bs.ParseCalendar(doc.Calendar)
+	if !ok {
+		return cal, entryError("This backup uses months this version does not know. Nothing was changed.")
 	}
+	english := 0
 	for _, m := range doc.Months {
-		if bs.IsEnglish(m.Name) {
-			return true
+		if _, ok := bs.ParseEnglish(m.Name); ok {
+			english++
 		}
 	}
-	return false
+	if english > 0 {
+		cal = bs.English
+	}
+	if cal == bs.English && english < len(doc.Months) {
+		return cal, entryError("This backup mixes Nepali and English months. Nothing was changed.")
+	}
+	return cal, nil
 }
 
 func validDate(s string) bool {
@@ -47,10 +56,18 @@ func validDate(s string) bool {
 	return err == nil
 }
 
-// restoreBackup writes a backup document for the user. merge adds what is missing; replace first clears the user's data.
+// restoreBackup writes a backup document for the user. merge adds what is missing; replace first clears the user's data and
+// follows the calendar of the file. Without replace the budget must follow it already.
 func restoreBackup(tx *sqlx.Tx, userID string, doc backupDoc, replace bool) (restoreCounts, error) {
 	var n restoreCounts
+	cal, err := fileCalendar(doc)
+	if err != nil {
+		return n, err
+	}
 	if replace {
+		if _, err := tx.Exec(`UPDATE users SET budget_calendar = $2 WHERE id = $1`, userID, cal.String()); err != nil {
+			return n, err
+		}
 		for _, q := range []string{
 			`DELETE FROM budget_months WHERE user_id = $1`,
 			`DELETE FROM savings_ledger WHERE user_id = $1`,
@@ -76,6 +93,10 @@ func restoreBackup(tx *sqlx.Tx, userID string, doc backupDoc, replace bool) (res
 		if m.Name == "" || !validDate(m.StartDate) || !validDate(m.EndDate) {
 			n.Skipped++
 			continue
+		}
+		if month, ok := bs.ParseEnglish(m.Name); ok {
+			first, last := month.Range()
+			m.Name, m.StartDate, m.EndDate = month.Label(), first.Format(dateLayout), last.Format(dateLayout)
 		}
 		if m.FundPct+m.FunPct+m.FuturePct <= 0 {
 			m.FundPct, m.FunPct, m.FuturePct = 40, 40, 20
@@ -212,7 +233,7 @@ func restoreBackup(tx *sqlx.Tx, userID string, doc backupDoc, replace bool) (res
 		}
 	}
 
-	monthStart, _ := currentMonthStart()
+	monthStart := monthStartFor(cal, time.Now()).Format(dateLayout)
 	for _, d := range doc.Debts {
 		d.Name = trimLabel(d.Name)
 		if d.Name == "" || d.Balance < 0 || d.APR < 0 || d.MinPayment < 0 {
@@ -316,6 +337,19 @@ func restoreBackup(tx *sqlx.Tx, userID string, doc backupDoc, replace bool) (res
 	return n, nil
 }
 
+// checkMerge refuses to mix months of two calendars.
+func checkMerge(tx *sqlx.Tx, userID string, doc backupDoc) error {
+	file, err := fileCalendar(doc)
+	if err != nil {
+		return err
+	}
+	cal, err := lockCalendar(tx, userID)
+	if err != nil || cal == file {
+		return err
+	}
+	return entryError(fmt.Sprintf("This backup uses %s months and your budget %s ones, so they can't be combined. Change Settings, Months first, or replace everything with the backup.", title(file), title(cal)))
+}
+
 // RestoreBackupHandler loads a JSON backup produced by /export. mode=merge (default) only adds what is
 // missing and never overwrites an existing month; mode=replace clears the account's data first.
 func RestoreBackupHandler(c echo.Context) error {
@@ -349,9 +383,6 @@ func RestoreBackupHandler(c echo.Context) error {
 	if doc.ExportedAt == "" && len(doc.Months) == 0 && len(doc.Savings) == 0 && len(doc.Transactions) == 0 {
 		return bad(c, "this is not a valid backup file")
 	}
-	if otherCalendar(doc) {
-		return bad(c, "This backup uses English months, which the website can't open yet. In the phone app, change Settings, Months to Nepali and save a new backup. Nothing was changed.")
-	}
 	if strings.TrimSpace(mode) == "" {
 		mode = "merge"
 	}
@@ -361,9 +392,17 @@ func RestoreBackupHandler(c echo.Context) error {
 		return fail(c, err)
 	}
 	defer func() { _ = tx.Rollback() }()
+	if mode == "replace" {
+		_, err = lockToChange(tx, userID)
+	} else {
+		err = checkMerge(tx, userID, doc)
+	}
+	if err != nil {
+		return entryFail(c, err)
+	}
 	counts, err := restoreBackup(tx, userID, doc, mode == "replace")
 	if err != nil {
-		return fail(c, err)
+		return entryFail(c, err)
 	}
 	if err := tx.Commit(); err != nil {
 		return fail(c, err)

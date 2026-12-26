@@ -13,7 +13,7 @@ import (
 	"github.com/labstack/echo/v4"
 )
 
-// PlannedCost is a one-time cost expected in a Nepali month: a trip, tax, a wedding gift.
+// PlannedCost is a one-time cost expected in one month: a trip, tax, a wedding gift.
 type PlannedCost struct {
 	ID         string  `json:"id" db:"id"`
 	Name       string  `json:"name" db:"name"`
@@ -30,20 +30,20 @@ const maxPlanned = 100
 // unpaid: deleting the entry that paid a cost brings the plan back.
 const unpaid = `NOT EXISTS (SELECT 1 FROM transactions t WHERE t.id = p.entry_id AND t.is_deleted = false)`
 
-func loadPlanned(userID string, now time.Time) ([]PlannedCost, error) {
+func loadPlanned(userID string, cal bs.Calendar, now time.Time) ([]PlannedCost, error) {
 	out := []PlannedCost{}
 	err := db.DB.Select(&out, `SELECT p.id, p.name, p.category, p.bucket, p.amount, TO_CHAR(p.month_start, 'YYYY-MM-DD') AS month_start
 		FROM planned_costs p WHERE p.user_id = $1 AND `+unpaid+` ORDER BY p.month_start, p.created_at`, userID)
 	if err != nil {
 		return nil, err
 	}
-	current := bs.Containing(now)
+	current := bs.Containing(cal, now)
 	for i := range out {
 		d, err := time.Parse(dateLayout, out[i].MonthStart)
 		if err != nil {
 			return nil, err
 		}
-		m := bs.Containing(d)
+		m := bs.Containing(cal, d)
 		out[i].Month, out[i].Overdue = m.Label(), m.Before(current)
 	}
 	return out, nil
@@ -91,6 +91,7 @@ func CreatePlannedHandler(c echo.Context) error {
 		Amount   float64 `json:"amount"`
 		BSYear   int     `json:"bs_year"`
 		BSMonth  int     `json:"bs_month"`
+		Calendar string  `json:"calendar"`
 	}
 	if err := c.Bind(&req); err != nil {
 		return bad(c, "invalid request")
@@ -112,15 +113,22 @@ func CreatePlannedHandler(c echo.Context) error {
 	if req.BSMonth < 1 || req.BSMonth > 12 {
 		return bad(c, "Pick a month.")
 	}
-	month, current := bs.Month{Year: req.BSYear, Index: req.BSMonth - 1}, bs.Containing(time.Now())
-	last := bs.Month{Year: current.Year + 1, Index: current.Index}
-	if month.Before(current) || last.Before(month) {
+	tx, cal, err := beginBudget(userID)
+	if err != nil {
+		return fail(c, err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	if !sameCalendar(req.Calendar, cal) {
+		return otherCalendar(c, cal)
+	}
+	month, current := bs.Month{Year: req.BSYear, Index: req.BSMonth - 1, Cal: cal}, bs.Containing(cal, time.Now())
+	if month.Before(current) || current.Add(12).Before(month) {
 		return bad(c, "Pick this month or one of the next twelve.")
 	}
 	start, _ := month.Range()
 
 	var id string
-	err := db.DB.Get(&id, `INSERT INTO planned_costs (user_id, name, category, bucket, amount, month_start)
+	err = tx.Get(&id, `INSERT INTO planned_costs (user_id, name, category, bucket, amount, month_start)
 		SELECT $1::uuid, $2::text, $3::text, $4::text, $5::numeric, $6::date
 		WHERE (SELECT COUNT(*) FROM planned_costs p WHERE p.user_id = $1::uuid AND `+unpaid+`) < $7 RETURNING id`,
 		userID, req.Name, req.Category, req.Bucket, req.Amount, start.Format(dateLayout), maxPlanned)
@@ -128,6 +136,9 @@ func CreatePlannedHandler(c echo.Context) error {
 		return bad(c, "That is a lot of plans. Remove some first.")
 	}
 	if err != nil {
+		return fail(c, err)
+	}
+	if err := tx.Commit(); err != nil {
 		return fail(c, err)
 	}
 	return c.JSON(http.StatusCreated, map[string]string{"id": id})
@@ -162,14 +173,14 @@ func PayPlannedHandler(c echo.Context) error {
 	if err := c.Bind(&req); err != nil {
 		return bad(c, "invalid request")
 	}
-	if err := EnsureCurrentMonths(userID, time.Now()); err != nil {
+	if _, err := EnsureCurrentMonths(userID, time.Now()); err != nil {
 		return fail(c, err)
 	}
 	rates, err := entryRates()
 	if err != nil {
 		return fail(c, err)
 	}
-	tx, err := db.DB.Beginx()
+	tx, _, err := beginBudget(userID)
 	if err != nil {
 		return fail(c, err)
 	}

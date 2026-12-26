@@ -29,7 +29,11 @@ const (
 // to call it. The name is empty when the month holds next to none of them.
 func (m Month) Festival() (share float64, name string) {
 	m = m.Normalize()
-	days, ok := festivalDays[m.Year]
+	year := m.Year
+	if m.Cal == English {
+		year += 57 // how far the Nepali year is ahead in autumn
+	}
+	days, ok := festivalDays[year]
 	if !ok {
 		return 0, ""
 	}

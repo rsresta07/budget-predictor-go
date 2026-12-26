@@ -434,14 +434,14 @@ func CreateEntriesHandler(c echo.Context) error {
 			return entryFail(c, err)
 		}
 	}
-	if err := EnsureCurrentMonths(userID, time.Now()); err != nil {
+	if _, err := EnsureCurrentMonths(userID, time.Now()); err != nil {
 		return fail(c, err)
 	}
 	rates, err := entryRates()
 	if err != nil {
 		return fail(c, err)
 	}
-	tx, err := db.DB.Beginx()
+	tx, _, err := beginBudget(userID)
 	if err != nil {
 		return fail(c, err)
 	}
@@ -491,7 +491,7 @@ func UpdateEntryHandler(c echo.Context) error {
 	if err != nil {
 		return fail(c, err)
 	}
-	tx, err := db.DB.Beginx()
+	tx, _, err := beginBudget(userID)
 	if err != nil {
 		return fail(c, err)
 	}
@@ -550,7 +550,7 @@ func DeleteTransactionHandler(c echo.Context) error {
 	if err != nil {
 		return fail(c, err)
 	}
-	tx, err := db.DB.Beginx()
+	tx, _, err := beginBudget(userID)
 	if err != nil {
 		return fail(c, err)
 	}

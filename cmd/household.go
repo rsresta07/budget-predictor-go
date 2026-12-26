@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/jmoiron/sqlx"
 	"github.com/labstack/echo/v4"
@@ -208,7 +209,10 @@ func HouseholdActivityHandler(c echo.Context) error {
 			return c.JSON(http.StatusForbidden, map[string]string{"error": "no access"})
 		}
 	}
-	start, _ := currentMonthStart()
+	cal, err := budgetCalendar(db.DB, ws)
+	if err != nil {
+		return fail(c, err)
+	}
 	var rows []struct {
 		ActorID  string  `db:"actor_id"`
 		Email    string  `db:"email"`
@@ -216,7 +220,7 @@ func HouseholdActivityHandler(c echo.Context) error {
 		Bucket   string  `db:"bucket"`
 		Amount   float64 `db:"amount"`
 	}
-	err := db.DB.Select(&rows, `
+	err = db.DB.Select(&rows, `
 		SELECT l.actor_id, u.email, l.category, l.bucket, SUM(l.delta)::float8 AS amount
 		FROM entry_log l
 		JOIN budget_months m ON m.id = l.month_id
@@ -224,7 +228,7 @@ func HouseholdActivityHandler(c echo.Context) error {
 		WHERE l.owner_id = $1 AND m.start_date = $2
 		GROUP BY l.actor_id, u.email, l.category, l.bucket
 		HAVING ABS(SUM(l.delta)) >= 0.005
-		ORDER BY u.email, amount DESC`, ws, start)
+		ORDER BY u.email, amount DESC`, ws, monthStartFor(cal, time.Now()).Format(dateLayout))
 	if err != nil {
 		return fail(c, err)
 	}

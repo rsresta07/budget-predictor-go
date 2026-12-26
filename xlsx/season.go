@@ -140,7 +140,7 @@ func seasonalFactor(vals, totals []float64, years [2]int, now float64) float64 {
 	return 1 + 0.5*(sum/2-1)
 }
 
-// sameMonthBefore returns the index of the target's Nepali month one and two years earlier, -1 if missing.
+// sameMonthBefore returns the index of the target's month one and two years earlier, -1 if missing.
 func sameMonthBefore(months []MonthlySheet, target string) [2]int {
 	out := [2]int{-1, -1}
 	want, ok := monthIndexOf(target)

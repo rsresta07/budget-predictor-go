@@ -29,14 +29,17 @@ func dateOnly(t time.Time) time.Time {
 	return time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, time.UTC)
 }
 
-// monthForRow resolves which Nepali month a stored row represents. A parseable
+// monthForRow resolves which month a stored row represents. For a Nepali budget a parseable
 // name (with year) wins; otherwise the middle of the stored date range decides.
-func monthForRow(r monthRow) bs.Month {
+func monthForRow(cal bs.Calendar, r monthRow) bs.Month {
+	mid := dateOnly(r.StartDate).AddDate(0, 0, int(dateOnly(r.EndDate).Sub(dateOnly(r.StartDate)).Hours()/48))
+	if cal == bs.English {
+		return bs.Containing(cal, mid)
+	}
 	if idx, year, ok := bs.Parse(r.Name); ok && year != 0 {
 		return bs.Month{Year: year, Index: idx}
 	}
-	mid := dateOnly(r.StartDate).AddDate(0, 0, int(dateOnly(r.EndDate).Sub(dateOnly(r.StartDate)).Hours()/48))
-	m := bs.Containing(mid)
+	m := bs.Containing(cal, mid)
 	if idx, _, ok := bs.Parse(r.Name); ok {
 		m.Index = idx
 	}
@@ -46,7 +49,7 @@ func monthForRow(r monthRow) bs.Month {
 // normalizeLegacyMonths rewrites months created under the old fixed-English-day
 // model (or typed by hand, e.g. "Asaar 2083") to the canonical Nepali label and
 // the real Nepali calendar date range, so auto-created months never duplicate them.
-// English months are left alone (docs/adr/0002-nepali-or-english-months.md).
+// Only for budgets with Nepali months; an English month found there is left alone.
 func normalizeLegacyMonths(userID string) error {
 	var rows []monthRow
 	if err := db.DB.Select(&rows, `SELECT id, name, start_date, end_date FROM budget_months WHERE user_id = $1`, userID); err != nil {
@@ -57,10 +60,10 @@ func normalizeLegacyMonths(userID string) error {
 		taken[r.Name] = true
 	}
 	for _, r := range rows {
-		if bs.IsEnglish(r.Name) {
+		if _, english := bs.ParseEnglish(r.Name); english {
 			continue // its totals belong to its own dates; a new name and dates would make them wrong
 		}
-		m := monthForRow(r)
+		m := monthForRow(bs.Nepali, r)
 		start, end := m.Range()
 		label := m.Label()
 		if r.Name != label && taken[label] {
@@ -100,18 +103,21 @@ type monthSeed struct {
 }
 
 // insertMonth creates a month row (plus carried-over accounts). It returns an
-// empty id when the month already exists.
+// empty id when the month already exists, and errOtherCalendar when the budget's calendar just changed.
 func insertMonth(userID string, s monthSeed) (string, error) {
 	if s.FundPct+s.FunPct+s.FuturePct <= 0 {
 		s.FundPct, s.FunPct, s.FuturePct = 40, 40, 20
 	}
 	start, end := s.Month.Range()
 
-	tx, err := db.DB.Beginx()
+	tx, cal, err := beginBudget(userID)
 	if err != nil {
 		return "", err
 	}
 	defer func() { _ = tx.Rollback() }()
+	if cal != s.Month.Cal {
+		return "", errOtherCalendar
+	}
 
 	var id string
 	err = tx.Get(&id, `
@@ -188,13 +194,29 @@ func seedFromPrevious(userID string, m bs.Month) (monthSeed, error) {
 	return seed, nil
 }
 
-// EnsureCurrentMonths guarantees the user has a row for every Nepali month up to
-// and including the current one, carrying balances forward from the last month.
-func EnsureCurrentMonths(userID string, now time.Time) error {
-	if err := normalizeLegacyMonths(userID); err != nil {
-		return err
+// EnsureCurrentMonths guarantees the user has a row for every month up to and including the current one,
+// carrying balances forward from the last month. It returns the calendar the budget follows.
+func EnsureCurrentMonths(userID string, now time.Time) (bs.Calendar, error) {
+	cal, err := budgetCalendar(db.DB, userID)
+	if err != nil {
+		return cal, err
 	}
-	current := bs.Containing(now)
+	err = ensureMonths(userID, cal, now)
+	if errors.Is(err, errOtherCalendar) { // changed on another device in this very moment
+		if cal, err = budgetCalendar(db.DB, userID); err == nil {
+			err = ensureMonths(userID, cal, now)
+		}
+	}
+	return cal, err
+}
+
+func ensureMonths(userID string, cal bs.Calendar, now time.Time) error {
+	if cal == bs.Nepali {
+		if err := normalizeLegacyMonths(userID); err != nil {
+			return err
+		}
+	}
+	current := bs.Containing(cal, now)
 
 	var rows []monthRow
 	if err := db.DB.Select(&rows, `SELECT id, name, start_date, end_date FROM budget_months WHERE user_id = $1 ORDER BY start_date DESC LIMIT 1`, userID); err != nil {
@@ -203,13 +225,9 @@ func EnsureCurrentMonths(userID string, now time.Time) error {
 
 	next := current
 	if len(rows) > 0 {
-		next = monthForRow(rows[0]).Next()
+		next = monthForRow(cal, rows[0]).Next()
 	}
-	earliest := current
-	for i := 1; i < maxAutoBackfill; i++ {
-		earliest = earliest.Prev()
-	}
-	if next.Before(earliest) {
+	if earliest := current.Add(1 - maxAutoBackfill); next.Before(earliest) {
 		next = earliest
 	}
 

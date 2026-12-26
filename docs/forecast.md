@@ -62,7 +62,7 @@ The month in progress is left out of the history once two finished months have d
 ## 4. Current Scope & Limitations
 
 - It needs at least one month with data; ranges become useful after about four months.
-- Festival dates are a table by year in [bs/festivals.go](../bs/festivals.go). A year that is not in it has no festival.
+- Festival dates are a table by year in [bs/festivals.go](../bs/festivals.go). A year that is not in it has no festival. With English months the same days are looked up, in October and November.
 - A better method must prove itself: replay it on real history first (`AGENTS.md`, B-13).
 - A change here must be made in the phone app too.
 

@@ -36,25 +36,35 @@ func TestFestivalsFollowTheMoon(t *testing.T) {
 		if gap := laxmi.Sub(tika).Hours() / 24; gap < 18 || gap > 21 {
 			t.Errorf("%d: %v days between tika and Laxmi Puja", year, gap)
 		}
-		var total float64
+		var total, english float64
 		for i := 0; i < 12; i++ {
-			s, _ := Month{year, i}.Festival()
-			total += s
+			s, _ := Month{Year: year, Index: i}.Festival()
+			e, _ := Month{Year: year - 57, Index: i, Cal: English}.Festival()
+			total, english = total+s, english+e
 		}
-		if math.Abs(total-1) > 1e-9 {
-			t.Errorf("%d: the months hold %v of the season", year, total)
+		if math.Abs(total-1) > 1e-9 || math.Abs(english-1) > 1e-9 {
+			t.Errorf("%d: the months hold %v and %v of the season", year, total, english)
 		}
 	}
 }
 
 func TestFestivalMovesBetweenMonths(t *testing.T) {
-	if s, n := (Month{2083, 6}).Festival(); n != "Dashain and Tihar" || s < 0.5 {
+	if s, n := (Month{Year: 2083, Index: 6}).Festival(); n != "Dashain and Tihar" || s < 0.5 {
 		t.Fatalf("Kartik 2083: %v %q", s, n)
 	}
-	if s, n := (Month{2084, 5}).Festival(); n != "Dashain" || s < 0.6 {
+	if s, n := (Month{Year: 2084, Index: 5}).Festival(); n != "Dashain" || s < 0.6 {
 		t.Fatalf("Ashwin 2084: %v %q", s, n)
 	}
-	if s, n := (Month{2083, 9}).Festival(); n != "" || s != 0 {
+	if s, n := (Month{Year: 2083, Index: 9}).Festival(); n != "" || s != 0 {
 		t.Fatalf("Magh 2083: %v %q", s, n)
+	}
+}
+
+func TestFestivalInEnglishMonths(t *testing.T) {
+	if s, n := (Month{Year: 2026, Index: 9, Cal: English}).Festival(); n != "Dashain" || s < 0.6 {
+		t.Fatalf("October 2026: %v %q", s, n)
+	}
+	if _, n := (Month{Year: 2026, Index: 10, Cal: English}).Festival(); n != "Tihar" {
+		t.Fatalf("November 2026: %q", n)
 	}
 }

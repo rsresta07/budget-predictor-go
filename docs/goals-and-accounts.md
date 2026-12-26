@@ -43,7 +43,7 @@ A goal in the list also has:
 **Every change to a goal** goes through `moveGoal`, or for entries `shiftGoal` and then `settleGoal`:
 
 1. `collected_total` moves.
-2. The movement is written to `savings_ledger` under its Nepali month.
+2. The movement is written to `savings_ledger` under its month.
 3. `goal_places` follows for the named account.
 4. `settleGoal` refuses a goal that ends below 0, and makes sure the places never add up to more than the goal holds.
 

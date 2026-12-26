@@ -28,7 +28,7 @@ type CategoryPrediction struct {
 	Confidence string `json:"confidence"`
 	// Method is the forecaster that backtested best for this category.
 	Method string `json:"method"`
-	// SeasonalFactor is the adjustment applied because this Nepali month stood out the same way in both
+	// SeasonalFactor is the adjustment applied because this month of the year stood out the same way in both
 	// of the last two years; 0 means none was made.
 	SeasonalFactor float64 `json:"seasonal_factor"`
 	// KnownBill: the amount comes from a recurring rule, not from a guess.
@@ -150,28 +150,44 @@ var nepaliCycleIndex = map[string]int{
 	"chaitra": 11, "chait": 11,
 }
 
-func inferNextNepaliMonth(latestName string) string {
-	fields := strings.Fields(strings.ToLower(strings.TrimSpace(latestName)))
-	idx := -1
-	year := 0
-	for _, f := range fields {
-		if i, ok := nepaliCycleIndex[f]; ok && idx == -1 {
-			idx = i
-		} else if y, err := strconv.Atoi(f); err == nil && y >= 2000 && y <= 2200 {
-			year = y
+var englishCycle = [12]string{
+	"January", "February", "March", "April", "May", "June",
+	"July", "August", "September", "October", "November", "December",
+}
+
+// monthIndexOf finds the month in a label: 0 to 11 for Nepali ones, 12 to 23 for English ones, so the two
+// never count as the same time of year.
+func monthIndexOf(label string) (int, bool) {
+	for _, f := range strings.Fields(strings.ToLower(label)) {
+		if i, ok := nepaliCycleIndex[f]; ok {
+			return i, true
+		}
+		for i, name := range englishCycle {
+			if f == strings.ToLower(name) {
+				return 12 + i, true
+			}
 		}
 	}
-	if idx == -1 {
+	return 0, false
+}
+
+func inferNextMonth(latestName string) string {
+	idx, ok := monthIndexOf(latestName)
+	if !ok {
 		return "Next Month"
 	}
-	nextIdx := (idx + 1) % 12
-	if nextIdx == 0 && year > 0 {
+	names := nepaliCycle
+	if idx >= 12 {
+		names, idx = englishCycle, idx-12
+	}
+	year, next := yearOf(latestName), (idx+1)%12
+	if year == 0 {
+		return names[next]
+	}
+	if next == 0 {
 		year++
 	}
-	if year > 0 {
-		return nepaliCycle[nextIdx] + " " + strconv.Itoa(year)
-	}
-	return nepaliCycle[nextIdx]
+	return names[next] + " " + strconv.Itoa(year)
 }
 
 func medianFloat64(vals []float64) float64 {
@@ -217,7 +233,7 @@ func Predict(wb *WorkbookData, opt Options) BudgetPrediction {
 	if out.NextMonth == "" {
 		out.NextMonth = "Next Month"
 		if wb != nil && len(wb.Months) > 0 {
-			out.NextMonth = inferNextNepaliMonth(wb.Months[0].Month)
+			out.NextMonth = inferNextMonth(wb.Months[0].Month)
 		}
 	}
 	if wb == nil {
@@ -599,13 +615,4 @@ func yearOf(label string) int {
 		}
 	}
 	return 0
-}
-
-func monthIndexOf(label string) (int, bool) {
-	for _, f := range strings.Fields(strings.ToLower(label)) {
-		if i, ok := nepaliCycleIndex[f]; ok {
-			return i, true
-		}
-	}
-	return 0, false
 }
