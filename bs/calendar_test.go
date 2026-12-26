@@ -78,3 +78,13 @@ func TestLabelRollover(t *testing.T) {
 		t.Fatalf("got %s", got)
 	}
 }
+
+func TestIsEnglish(t *testing.T) {
+	for label, want := range map[string]bool{
+		"December 2026": true, " may  2027 ": true, "Mangsir 2083": false, "Asaar 2083": false, "December": false, "": false, "My December 2026": false,
+	} {
+		if IsEnglish(label) != want {
+			t.Errorf("IsEnglish(%q) = %v", label, !want)
+		}
+	}
+}

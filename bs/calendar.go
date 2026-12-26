@@ -187,3 +187,10 @@ func Parse(name string) (index int, year int, ok bool) {
 	}
 	return index, year, index >= 0
 }
+
+// IsEnglish reports whether label names an English month as the phone app writes it, e.g. "December 2026".
+// Such months are not supported here yet: docs/adr/0002-nepali-or-english-months.md.
+func IsEnglish(label string) bool {
+	_, err := time.Parse("January 2006", strings.Join(strings.Fields(label), " "))
+	return err == nil
+}

@@ -81,6 +81,7 @@ Read from the environment, then from `.env`. Never commit `.env`.
 | [Notifications](./docs/notifications.md) | Rules, queue, devices |
 | [Deploy](./docs/deploy.md) | Putting it online for free |
 | [ADR 1: Rate limiting](./docs/adr/0001-rate-limiting.md) | Why the limits are what they are |
+| [ADR 2: Nepali or English months](./docs/adr/0002-nepali-or-english-months.md) | The same choice as in the phone app: decided, only the first step is built |
 
 How to write these: [DOCS.md](./DOCS.md). Rules for changing the code: [AGENTS.md](./AGENTS.md).
 

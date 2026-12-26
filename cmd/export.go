@@ -80,7 +80,9 @@ type exportPlanned struct {
 
 // backupDoc is the JSON backup format; RestoreBackupHandler reads the same shape.
 type backupDoc struct {
-	ExportedAt   string                `json:"exported_at"`
+	ExportedAt string `json:"exported_at"`
+	// Calendar is written by the phone app for English months, which can't be restored here yet.
+	Calendar     string                `json:"calendar,omitempty"`
 	Months       []exportMonth         `json:"months"`
 	Transactions []TransactionResponse `json:"transactions"`
 	// Loans are the lent and borrowed entries, apart because older versions refuse those kinds.

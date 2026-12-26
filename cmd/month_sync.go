@@ -46,6 +46,7 @@ func monthForRow(r monthRow) bs.Month {
 // normalizeLegacyMonths rewrites months created under the old fixed-English-day
 // model (or typed by hand, e.g. "Asaar 2083") to the canonical Nepali label and
 // the real Nepali calendar date range, so auto-created months never duplicate them.
+// English months are left alone (docs/adr/0002-nepali-or-english-months.md).
 func normalizeLegacyMonths(userID string) error {
 	var rows []monthRow
 	if err := db.DB.Select(&rows, `SELECT id, name, start_date, end_date FROM budget_months WHERE user_id = $1`, userID); err != nil {
@@ -56,6 +57,9 @@ func normalizeLegacyMonths(userID string) error {
 		taken[r.Name] = true
 	}
 	for _, r := range rows {
+		if bs.IsEnglish(r.Name) {
+			continue // its totals belong to its own dates; a new name and dates would make them wrong
+		}
 		m := monthForRow(r)
 		start, end := m.Range()
 		label := m.Label()

@@ -3,9 +3,11 @@ package cmd
 import (
 	"bytes"
 	"encoding/json"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -170,5 +172,47 @@ func TestBackupKeepsLimitStartAndDebtHistory(t *testing.T) {
 	}
 	if h := again.Debts[0].History; len(h) != 2 || h[0].Balance != 900 || h[0].MonthStart != "2026-01-15" {
 		t.Fatalf("history %+v", h)
+	}
+}
+
+// Until English months are supported, a backup with them is refused before anything is touched.
+func TestBackupWithEnglishMonthsIsRefused(t *testing.T) {
+	b := newBudget(t)
+	for name, file := range map[string]string{
+		"field": `{"exported_at": "2026-12-26T00:00:00Z", "calendar": "english"}`,
+		"names": `{"months": [{"name": "December 2026", "start_date": "2026-12-01", "end_date": "2026-12-31"}]}`,
+	} {
+		var body bytes.Buffer
+		w := multipart.NewWriter(&body)
+		part, _ := w.CreateFormFile("file", "backup.json")
+		_, _ = part.Write([]byte(file))
+		_ = w.Close()
+		req := httptest.NewRequest(http.MethodPost, "/?mode=replace", &body)
+		req.Header.Set("Content-Type", w.FormDataContentType())
+		rec := httptest.NewRecorder()
+		c := echo.New().NewContext(req, rec)
+		c.Set("user_id", b.user)
+		if err := RestoreBackupHandler(c); err != nil {
+			t.Fatal(err)
+		}
+		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "English months") {
+			t.Fatalf("%s: %d %s", name, rec.Code, rec.Body)
+		}
+	}
+	b.want(0, 0, 1000) // "replace" cleared nothing
+}
+
+func TestEnglishMonthsAreNotRenamed(t *testing.T) {
+	b := newBudget(t)
+	db.DB.MustExec(`INSERT INTO budget_months (user_id, name, start_date, end_date) VALUES ($1, 'June 2026', '2026-06-01', '2026-06-30'), ($1, 'Asaar 2080', '2023-06-15', '2023-07-14')`, b.user)
+	if err := EnsureCurrentMonths(b.user, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	if err := db.DB.Select(&names, `SELECT name || ' ' || start_date::text FROM budget_months WHERE user_id = $1 AND start_date < '2026-06-02' ORDER BY start_date`, b.user); err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"Ashadh 2080 2023-06-16", "June 2026 2026-06-01"}; !slices.Equal(names, want) {
+		t.Fatalf("got %q, want %q", names, want)
 	}
 }

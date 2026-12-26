@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"masanta-api/bs"
 	"masanta-api/db"
 	"net/http"
 	"strings"
@@ -25,6 +26,20 @@ type restoreCounts struct {
 	Debts        int `json:"debts"`
 	Planned      int `json:"planned"`
 	Skipped      int `json:"skipped"`
+}
+
+// otherCalendar reports whether a backup follows months this API does not know. The names are checked
+// too: the field gets lost when a file passes through an older version.
+func otherCalendar(doc backupDoc) bool {
+	if doc.Calendar != "" && doc.Calendar != "nepali" {
+		return true
+	}
+	for _, m := range doc.Months {
+		if bs.IsEnglish(m.Name) {
+			return true
+		}
+	}
+	return false
 }
 
 func validDate(s string) bool {
@@ -333,6 +348,9 @@ func RestoreBackupHandler(c echo.Context) error {
 	}
 	if doc.ExportedAt == "" && len(doc.Months) == 0 && len(doc.Savings) == 0 && len(doc.Transactions) == 0 {
 		return bad(c, "this is not a valid backup file")
+	}
+	if otherCalendar(doc) {
+		return bad(c, "This backup uses English months, which the website can't open yet. In the phone app, change Settings, Months to Nepali and save a new backup. Nothing was changed.")
 	}
 	if strings.TrimSpace(mode) == "" {
 		mode = "merge"
