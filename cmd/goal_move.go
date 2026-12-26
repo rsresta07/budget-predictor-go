@@ -19,6 +19,8 @@ type MoveGoalRequest struct {
 	Account   string  `json:"account"`
 	Amount    float64 `json:"amount"`    // NPR
 	Direction string  `json:"direction"` // "to_goal" | "to_account"
+	// KeepIn is the account that holds the goal's money, or held it when it comes back. Empty means Account.
+	KeepIn string `json:"keep_in"`
 }
 
 // MoveGoalMoneyHandler moves money between an account and a savings goal in the current month.
@@ -113,7 +115,10 @@ func MoveGoalMoneyHandler(c echo.Context) error {
 	if err != nil {
 		return fail(c, err)
 	}
-	move := Entry{Kind: "expense", Category: goal.Name, Name: goal.Name, Amount: amount, Date: now.Format(dateLayout), Account: acc.Account, Bucket: futureBucketName}
+	move := Entry{Kind: "expense", Category: goal.Name, Name: goal.Name, Amount: amount, Date: now.Format(dateLayout), Account: acc.Account, ToAccount: req.KeepIn, Bucket: futureBucketName}
+	if err := move.normalise(); err != nil {
+		return entryFail(c, err)
+	}
 	if _, err := saveEntry(tx, userID, actorOf(c, userID), move, rates); err != nil {
 		return entryFail(c, err)
 	}

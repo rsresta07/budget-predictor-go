@@ -34,7 +34,7 @@ Importing a bank statement: [Imports](./imports.md).
 | `date` | Decides the month |
 | `category`, `bucket` | Needed for spending; income needs only the category |
 | `name` | Title. For a loan, the other person. The category when left out |
-| `account`, `to_account` | Where money left or arrived. Optional except for transfers |
+| `account`, `to_account` | Where money left or arrived. Optional except for transfers. On a savings entry, `to_account` is the account that keeps the goal's money, when that is another one |
 | `goal` | The goal that paid, or that received income or borrowed money |
 | `note` | Up to 2000 bytes |
 
@@ -66,7 +66,8 @@ In lists, `kind=saving` finds money moved to savings and `kind=loan` finds lent 
 
 1. **Change:** the old version is taken out, the new one put in, and only then are the goals checked. A change of only the title or note moves nothing, so it works when the goal or account is gone.
 2. **Delete:** the row stays, marked `is_deleted`.
-3. **Not counted:** rows from a bank statement (`linked = false`) are listed but change no totals, also when edited.
+3. **Goal money kept elsewhere:** a savings entry from Bank with `to_account` Cash lowers Bank and adds to what the goal holds in Cash. Cash's own balance stays as it is, because goal money sits on top of it. Below 0, it comes out of what the goal holds in Cash and arrives in Bank. Without `to_account`, or with the same name twice, it is kept in `account`.
+4. **Not counted:** rows from a bank statement (`linked = false`) are listed but change no totals, also when edited.
 
 Refused with a plain sentence:
 
@@ -75,6 +76,7 @@ Refused with a plain sentence:
 - a refund larger than what was spent in that category that month
 - giving back more than was lent or borrowed
 - a goal that would end below 0
+- goal money kept in an account that is not in that month, or for a name that is no goal
 
 ---
 

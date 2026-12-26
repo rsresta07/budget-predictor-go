@@ -28,6 +28,14 @@ type Entry struct {
 	Goal string `json:"goal" db:"goal"`
 }
 
+// keptIn is the account that holds the goal money of a savings entry: usually the one it was paid from.
+func (e Entry) keptIn() string {
+	if e.Kind == "expense" && e.Bucket == futureBucketName && e.ToAccount != "" {
+		return e.ToAccount
+	}
+	return e.Account
+}
+
 func (e Entry) isLoan() bool { return e.Kind == "lent" || e.Kind == "borrowed" }
 
 // entryError is a problem the person can fix, as opposed to a server fault.
@@ -58,9 +66,11 @@ func (e *Entry) normalise() error {
 		if !validBucket(e.Bucket) {
 			return entryError("Choose needs, wants or savings.")
 		}
-		e.ToAccount = ""
 		if e.Bucket == futureBucketName {
 			e.Goal = "" // the category is the goal
+		}
+		if e.Bucket != futureBucketName || strings.EqualFold(e.Account, e.ToAccount) {
+			e.ToAccount = "" // only goal money can be kept in another account
 		}
 	case "income":
 		e.Bucket, e.ToAccount = "", ""
@@ -121,7 +131,12 @@ func applyEntry(tx *sqlx.Tx, userID, actorID string, e Entry, sign float64, rate
 		}
 		cash = -applied
 		if e.Bucket == futureBucketName {
-			if err := shiftGoal(tx, userID, e.Category, m.Start, applied, "deposit", e.Account, belowZero); err != nil {
+			if sign > 0 && e.ToAccount != "" {
+				if err := checkKeptIn(tx, userID, m.ID, e); err != nil {
+					return err
+				}
+			}
+			if err := shiftGoal(tx, userID, e.Category, m.Start, applied, "deposit", e.keptIn(), belowZero); err != nil {
 				return err
 			}
 		}
@@ -195,6 +210,26 @@ func applyEntry(tx *sqlx.Tx, userID, actorID string, e Entry, sign float64, rate
 	return nil
 }
 
+// checkKeptIn refuses goal money kept in an account that is not there, or for a goal that is not there: nothing
+// would remember where that money is.
+func checkKeptIn(tx *sqlx.Tx, userID, monthID string, e Entry) error {
+	var known struct {
+		Goal    bool `db:"goal"`
+		Account bool `db:"account"`
+	}
+	if err := tx.Get(&known, `SELECT EXISTS (SELECT 1 FROM savings_plans WHERE user_id = $1 AND LOWER(name) = LOWER($2)) AS goal,
+		EXISTS (SELECT 1 FROM month_accounts WHERE month_id = $3 AND LOWER(account) = LOWER($4)) AS account`, userID, e.Category, monthID, e.ToAccount); err != nil {
+		return err
+	}
+	if !known.Goal {
+		return entryError("Choose a goal to keep the money in another account.")
+	}
+	if !known.Account {
+		return entryError("There is no account called " + e.ToAccount + " in that month.")
+	}
+	return nil
+}
+
 // belowZero lets a goal pass below zero until settleGoal looks at the end result.
 var belowZero = math.Inf(-1)
 
@@ -208,7 +243,7 @@ func settleGoals(tx *sqlx.Tx, userID string, entries ...Entry) error {
 		if goal == "" {
 			continue
 		}
-		if err := settleGoal(tx, userID, goal, e.Account); err != nil {
+		if err := settleGoal(tx, userID, goal, e.keptIn()); err != nil {
 			return err
 		}
 	}

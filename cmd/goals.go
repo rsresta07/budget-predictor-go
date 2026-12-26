@@ -96,7 +96,7 @@ func settleGoal(tx *sqlx.Tx, userID, name, account string) error {
 	for _, p := range places {
 		take := math.Min(need, p.Amount)
 		if take < 0.005 {
-			break
+			continue // an account that was just emptied; the next one may still hold too much
 		}
 		need -= take
 		if _, err := tx.Exec(`UPDATE goal_places SET amount = amount - $4 WHERE user_id = $1 AND LOWER(goal) = LOWER($2) AND account = $3`, userID, name, p.Account, take); err != nil {

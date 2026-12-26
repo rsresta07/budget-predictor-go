@@ -24,7 +24,7 @@ Web side: [goals-and-accounts.md](https://github.com/rsresta07/masanta-ui/blob/m
 | GET | `/budget/savings` | `GetSavingsPlansHandler` | Paged, `search`. `summary`: `{total_saved, total_target, toward_target}` |
 | POST | `/budget/savings` | `UpsertSavingsPlanHandler` | Makes or changes the goal with that exact `name` |
 | DELETE | `/budget/savings?name=` | `DeleteSavingsPlanHandler` | Removes the goal and its history |
-| POST | `/budget/savings/move` | `MoveGoalMoneyHandler` | `{goal, account, amount, direction}`, `to_goal` or `to_account` |
+| POST | `/budget/savings/move` | `MoveGoalMoneyHandler` | `{goal, account, amount, direction, keep_in}`. `direction` is `to_goal` or `to_account`; `keep_in` is optional |
 | PUT | `/budget/accounts/savings` | `SetAccountSavingsHandler` | `{account, savings}`. Moves no money |
 | GET | `/budget/rates` | `GetRatesHandler` | `{rates, source, rate_date, updated_at, stale}`. `?refresh=1` asks again |
 
@@ -47,7 +47,7 @@ A goal in the list also has:
 3. `goal_places` follows for the named account.
 4. `settleGoal` refuses a goal that ends below 0, and makes sure the places never add up to more than the goal holds.
 
-**Moving money** between an account and a goal is saved as an ordinary savings entry in the current month, negative when it comes back. It is refused when the account or the goal does not hold enough.
+**Moving money** between an account and a goal is saved as an ordinary savings entry in the current month, negative when it comes back. It is refused when the account or the goal does not hold enough. `keep_in` names the account that holds the goal's money, or held it when it comes back; without it, that is `account`.
 
 **Editing the collected amount by hand** is written down as a movement in the current month. It changes no account.
 

@@ -189,3 +189,105 @@ func TestEnglishMonthsAreNotRenamed(t *testing.T) {
 		t.Fatalf("got %q, want %q", names, want)
 	}
 }
+
+// places lists where the goal's money is, like "Cash 500".
+func (b budget) places() string {
+	b.t.Helper()
+	var out []string
+	if err := db.DB.Select(&out, `SELECT account || ' ' || ROUND(amount)::text FROM goal_places WHERE user_id = $1 ORDER BY account`, b.user); err != nil {
+		b.t.Fatal(err)
+	}
+	return strings.Join(out, ", ")
+}
+
+func (b budget) wantPlaces(want string) {
+	b.t.Helper()
+	if got := b.places(); got != want {
+		b.t.Fatalf("kept in %q, want %q", got, want)
+	}
+}
+
+func TestGoalMoneyKeptInAnotherAccount(t *testing.T) {
+	b := newBudget(t)
+	cash := func() (v float64) {
+		b.get(&v, `SELECT a.amount FROM month_accounts a JOIN budget_months m ON m.id = a.month_id WHERE m.user_id = $1 AND a.account = 'Cash'`, b.user)
+		return v
+	}
+	e := Entry{Kind: "expense", Category: "Laptop", Amount: 500, Date: b.day, Account: "Bank", ToAccount: "Cash", Bucket: futureBucketName}
+	id := b.add(e)
+	b.want(500, 500, 500)
+	b.wantPlaces("Cash 500")
+	if cash() != 200 { // goal money sits on top of the account's own balance
+		t.Fatalf("Cash holds %.2f of its own", cash())
+	}
+	goals := []SavingsGoal{{}}
+	goals[0].Name = "Laptop"
+	if err := fillGoalMoney(b.user, goals); err != nil {
+		t.Fatal(err)
+	}
+	if s := goals[0].Sources; len(s) != 1 || s[0] != (GoalMoney{"Bank", 500}) {
+		t.Fatalf("came from %+v", s)
+	}
+
+	edit := func(e Entry) {
+		t.Helper()
+		if rec := b.call(UpdateEntryHandler, id, e); rec.Code != http.StatusOK {
+			t.Fatalf("edit: %s", rec.Body)
+		}
+	}
+	e.Amount = 300
+	edit(e)
+	b.want(300, 300, 700)
+	b.wantPlaces("Cash 300")
+	e.ToAccount = "bank" // the same account as it came from
+	edit(e)
+	b.want(300, 300, 700)
+	b.wantPlaces("Bank 300")
+	e.ToAccount = "Cash"
+	edit(e)
+	b.wantPlaces("Cash 300")
+
+	// Back to the bank, out of the cash that held it.
+	move := MoveGoalRequest{Goal: "Laptop", Account: "Bank", Amount: 100, Direction: "to_account", KeepIn: "Cash"}
+	if rec := b.call(MoveGoalMoneyHandler, "", move); rec.Code != http.StatusOK {
+		t.Fatalf("move back: %s", rec.Body)
+	}
+	b.want(200, 200, 800)
+	b.wantPlaces("Cash 200")
+	move.Direction, move.KeepIn = "to_goal", ""
+	if rec := b.call(MoveGoalMoneyHandler, "", move); rec.Code != http.StatusOK {
+		t.Fatalf("move in: %s", rec.Body)
+	}
+	b.want(300, 300, 700)
+	b.wantPlaces("Bank 100, Cash 200")
+
+	// 100 of the entry was already taken out, so another 100 has to be there before it can go.
+	if rec := b.call(MoveGoalMoneyHandler, "", move); rec.Code != http.StatusOK {
+		t.Fatalf("move in again: %s", rec.Body)
+	}
+	if rec := b.call(DeleteTransactionHandler, id, nil); rec.Code != http.StatusOK {
+		t.Fatalf("delete: %s", rec.Body)
+	}
+	b.want(100, 100, 900)
+	b.wantPlaces("Bank 100")
+}
+
+func TestKeptInNeedsAnAccountAndAGoal(t *testing.T) {
+	b := newBudget(t)
+	good := Entry{Kind: "expense", Category: "Laptop", Amount: 50, Date: b.day, Account: "Bank", ToAccount: "Cash", Bucket: futureBucketName}
+	for want, change := range map[string]func(*Entry){
+		"no account called Wallet": func(e *Entry) { e.ToAccount = "Wallet" },
+		"Choose a goal":            func(e *Entry) { e.Category = "Rainy days" },
+	} {
+		e := good
+		change(&e)
+		if rec := b.call(CreateEntriesHandler, "", map[string]interface{}{"entries": []Entry{e}}); rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), want) {
+			t.Fatalf("%s: %d %s", want, rec.Code, rec.Body)
+		}
+	}
+	b.want(0, 0, 1000)
+	food := Entry{Kind: "expense", Category: "Food", Amount: 50, Date: b.day, Account: "Bank", ToAccount: "Cash", Bucket: "Fundamentals"}
+	if err := food.normalise(); err != nil || food.ToAccount != "" {
+		t.Fatalf("spending is kept nowhere: %q %v", food.ToAccount, err)
+	}
+}
